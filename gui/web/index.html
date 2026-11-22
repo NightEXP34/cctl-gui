@@ -1198,7 +1198,12 @@ const ACT={
  rrlist:async el=>{await run('Supported refresh rates','rr',[],el);toggleConsole(true)},
  scset:el=>{const v=$('#scIn').value.trim();if(!/^(\d+(\.\d+)?|\d+x\d+)$/.test(v)) return toast('Use a factor (0.75) or a resolution (1920x1080)','err');run('Screen scale → '+v,'scale',[v],el)},
  scoff:el=>run('Screen scale off','scale',['off'],el),
- mux:async el=>{if(await confirmBox({title:'Switch GPU MUX mode?',body:'The change is staged in UEFI NVRAM and only takes effect after a <b>reboot</b>. In dGPU mode the display on X11 may boot at 40 Hz until you set it back.',ok:'Switch',danger:true})) run('MUX switch staged','mux',['switch'],el)},
+ mux:async el=>{
+   if(!await confirmBox({title:'Switch GPU MUX mode?',body:'The change is staged in UEFI NVRAM and only takes effect after a <b>reboot</b>. In dGPU mode the display on X11 may boot at 40 Hz until you set it back.',ok:'Switch',danger:true})) return;
+   busy(el,true);const res=await api('POST','/api/run',{cmd:'mux',args:['switch']});busy(el,false);
+   /* cctl asks "[y/N]" on stdin; a server without a way to answer yields "Aborted." with rc 0. Never report that as success. */
+   if(res.rc===0&&!/switched/i.test(res.stdout||'')) {res.rc=1;res.stderr='Not applied: '+(firstLine(res.stdout)||'no confirmation received')+' (the server could not answer the confirmation prompt)'}
+   done(res.rc===0?'MUX switch staged, reboot to apply':'MUX switch','mux switch',res)},
  clk:async el=>{
    const c=CLOCKS.find(x=>x.key===el.dataset.k);
    if(el.dataset.op==='reset') return run(c.label+' reset','nvidia',[c.key,'reset'],el);

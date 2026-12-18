@@ -86,7 +86,7 @@ static const struct kbd_preset kbd_presets[] = {
     { "blue",         0,   0, 255 },
     { "coral",      255, 127,  80 },
     { "cyan",         0, 255, 255 },
-    { "green",        0, 200,   0 },
+    { "green",        0, 255,   0 },
     { "lime",       128, 255,   0 },
     { "orange",     255, 136,   0 },
     { "pink",       255,   0, 255 },
@@ -288,7 +288,7 @@ static long proc_starttime(pid_t pid)
     buf[n] = '\0';
     /* comm sits inside parentheses and may contain spaces/parens, so parse
      * from the LAST ')' onward. Fields after that: state(3), ppid(4), ...
-     * starttime is field 22 → the 19th token after the paren. */
+     * starttime is field 22 → the 20th token after the paren. */
     char *rp = strrchr(buf, ')');
     if (!rp || !rp[1]) return -1;
     char *p = rp + 1;

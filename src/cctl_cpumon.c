@@ -5,10 +5,15 @@
  * Run:     cctl cpumon [--json] [--live] [--interval SEC]
  *          Press q or Ctrl-C to quit the visual monitor.
  *
- * Needs a terminal of at least 118x36 with truecolor + UTF-8.
+ * Needs a truecolor + UTF-8 terminal.
+ *   118x30 or larger  full view. Bigger windows scale the whole picture up
+ *                     (same proportions, centred) to fill the window.
+ *   60x16 .. 117x29   compact view (bars + core list); full view returns as
+ *                     soon as the window reaches 118x30.
+ *   below 60x16       "terminal too small" notice.
  *
  * ---------------------------------------------------------------------------
- * LIVE DATA SOURCES (all plain file reads, nothing is spawned)
+ * LIVE DATA SOURCES (direct file reads/ioctls, no subprocesses)
  *   /proc/stat                                   per-thread + total utilisation
  *   /sys/devices/system/cpu/cpuN/cpufreq/...     per-core frequency and limits
  *   /sys/devices/cpu_core/cpus, cpu_atom/cpus    P-core / E-core split (hybrid Intel)
@@ -53,8 +58,8 @@
 #include <time.h>
 #include <unistd.h>
 
-/* Shared live TCC/EC detector from cctl_platform.inc. */
-extern int cctl_live_ec_state(int *tcc_offset, int *prochot_c);
+/* Shared cache-only EC detector from cctl_platform.inc. */
+extern int cctl_ec_code_from_cache(int *cache_cleared, int *prochot_c);
 
 /* ------------------------------------------------------------------ layout */
 #define CCTL_MON_W 118            /* canvas size in cells */
@@ -71,6 +76,10 @@ extern int cctl_live_ec_state(int *tcc_offset, int *prochot_c);
 #define R_CL_FANINFO2 0x8008ED11
 
 #include "cctl_monitor_common.h"
+
+/* Smallest window the compact view works in (the full view needs W x H). */
+#define CPUMON_MIN_W 60
+#define CPUMON_MIN_H 16
 
 #define X_THM   0
 #define X_CPU   11
@@ -294,7 +303,7 @@ static void draw_fan(int cx, int cy, int rx, int ry, double phase, bool stopped,
         put(cx + sx * rx, cy + sy * ry, 0x25CB, C_DIM, 0);
 }
 
-static void draw_title(const CpuSnapshot *s, double t)
+static void draw_title(const CpuSnapshot *s, double t, int w)
 {
     static const char *ttl = "CPU//MON";
     put(0, 0, 0x258C, C_CYAN, 1);
@@ -308,14 +317,14 @@ static void draw_title(const CpuSnapshot *s, double t)
         else                snprintf(ec, sizeof ec, "--");
         snprintf(b, sizeof b, "%s \xC2\xB7 %s \xC2\xB7 EC code %s",
                  s->governor[0] ? s->governor : "?", s->epp[0] ? s->epp : "-", ec);
-        off = text_r(W - 1, 0, C_DIM, 0, "%s", b) + 3;
+        off = text_r(w - 1, 0, C_DIM, 0, "%s", b) + 3;
         if (s->turbo_known) {
             double pl = 0.6 + 0.4 * sin(t * 4.0);
-            if (s->turbo_on) text_r(W - 1 - off, 0, mix(C_AMBER, C_WHITE, pl * 0.4), 1, "\xE2\x96\xB2 TURBO ON");
-            else             text_r(W - 1 - off, 0, C_LABEL, 1, "\xE2\x96\xBC TURBO OFF");
+            if (s->turbo_on) text_r(w - 1 - off, 0, mix(C_AMBER, C_WHITE, pl * 0.4), 1, "\xE2\x96\xB2 TURBO ON");
+            else             text_r(w - 1 - off, 0, C_LABEL, 1, "\xE2\x96\xBC TURBO OFF");
         }
-    } else text_r(W - 1, 0, C_AMBER, 1, "\xE2\x97\x90 SYNCING");
-    for (int x = 0; x < W; x++) put(x, 1, 0x2500, grad(G_TITLE, NSTOP(G_TITLE), (double)x / W), 0);
+    } else text_r(w - 1, 0, C_AMBER, 1, "\xE2\x97\x90 SYNCING");
+    for (int x = 0; x < w; x++) put(x, 1, 0x2500, grad(G_TITLE, NSTOP(G_TITLE), (double)x / w), 0);
 }
 
 /* ------------------------------------------------------------- thermometer */
@@ -582,7 +591,6 @@ static void draw_fan_panel(const CpuSnapshot *s, const Ui *u, double t)
     else              text_c(mx, y0 + 9, C_GREEN, 1, "\xE2\x97\x8F SPIN");
 
     /* heatsink fins + airflow that warms as it passes through */
-    text_l(x0 + 45, y0 + 1, C_DIM, 0, "AIRFLOW \xE2\x96\xB8");
     RGB hot = grad(G_TEMP, NSTOP(G_TEMP), clamp01(u->f_temp * 0.8 + 0.2));
     for (int ri = 0; ri < 4; ri++) {
         int y = y0 + 2 + ri * 2;
@@ -614,24 +622,20 @@ typedef struct {
     double f;
 } CoreItem;
 
-static void draw_group(const CpuSnapshot *s, const Ui *u, int y, int rows, int g, bool show_threads, double t)
+static const char *core_title(const CpuSnapshot *s, int g, bool show_threads)
 {
-    CoreItem items[MAX_CPU];
-    int n = 0;
-    const RGB *gr = g ? G_ECORE : G_PCORE;
-    const char *title;
     if (s->hybrid) {
-        if (show_threads) title = g ? "E-THREADS" : "P-THREADS";
-        else              title = g ? "E-CORES" : "P-CORES";
-    } else {
-        title = show_threads ? "THREADS" : "CORES";
+        if (show_threads) return g ? "E-THREADS" : "P-THREADS";
+        return g ? "E-CORES" : "P-CORES";
     }
+    return show_threads ? "THREADS" : "CORES";
+}
+
+/* The rows of one core group: one item per physical core, or per thread. */
+static int build_core_items(const CpuSnapshot *s, const Ui *u, int g, bool show_threads, CoreItem *items)
+{
+    int n = 0;
     char lc = s->hybrid ? (g ? 'E' : 'P') : 'C';
-    int x = X_R, h = rows + 2;
-    bool act = s->valid;
-
-    module(x, y, W_R, h, title, grad(gr, 5, 0.45));
-
     if (show_threads) {
         int core_idx_in_grp = 0;
         for (int c = 0; c < s->ncore; c++) {
@@ -679,6 +683,19 @@ static void draw_group(const CpuSnapshot *s, const Ui *u, int y, int rows, int g
             core_idx_in_grp++;
         }
     }
+    return n;
+}
+
+static void draw_group(const CpuSnapshot *s, const Ui *u, int y, int rows, int g, bool show_threads, double t)
+{
+    CoreItem items[MAX_CPU];
+    const RGB *gr = g ? G_ECORE : G_PCORE;
+    const char *title = core_title(s, g, show_threads);
+    int x = X_R, h = rows + 2;
+    bool act = s->valid;
+
+    module(x, y, W_R, h, title, grad(gr, 5, 0.45));
+    int n = build_core_items(s, u, g, show_threads, items);
 
     double mx = s->grp_max_mhz[g], avg = 0;
     int navg = 0;
@@ -694,10 +711,6 @@ static void draw_group(const CpuSnapshot *s, const Ui *u, int y, int rows, int g
     if (act && navg > 0) hx += text_l(hx, y, C_TEXT, 1, "%.0f", avg);
     else                 hx += text_l(hx, y, C_DIM, 0, "--");
     text_l(hx, y, C_LABEL, 0, " MHz ");
-    if (act && s->turbo_known) {
-        if (s->turbo_on) text_r(x + W_R - 3, y, C_AMBER, 1, " \xE2\x96\xB2 TURBO ");
-        else             text_r(x + W_R - 3, y, C_LABEL, 0, " \xE2\x96\xBC NO TURBO ");
-    }
 
     int shown = rows * 2;
     for (int r = 0; r < rows; r++) for (int c = 0; c < 2; c++) {
@@ -716,6 +729,35 @@ static void draw_group(const CpuSnapshot *s, const Ui *u, int y, int rows, int g
 }
 
 /* ------------------------------------------------------------------- power */
+/* One-line package state (throttling / power limits / idle), shared by the full and compact views. */
+static const char *cpu_state_text(const CpuSnapshot *s, RGB *col)
+{
+    const char *st = "--"; RGB sc = C_DIM;
+    if (s->valid) {
+        bool pw = s->power_ok && s->pl_ok;
+        if (s->throttle_status_ok && s->thermal_throttling)
+            { st = "\xE2\x96\xB2 THERMAL THROTTLE"; sc = C_RED; }
+        else if (s->throttle_event_recent)
+            { st = "\xE2\x96\xA0 RECENT THERMAL EVENT"; sc = C_RED; }
+        else if (s->throttle_status_ok && s->power_limit_active)
+            { st = "\xE2\x96\xB2 POWER LIMIT ACTIVE"; sc = C_MAG; }
+        else if (pw && s->pkg_w >= s->pl2_w * 0.98)
+            { st = "\xE2\x96\xB2 NEAR PL2 (est.)"; sc = C_MAG; }
+        else if (pw && s->pkg_w > s->pl1_w * 1.02)
+            { st = "\xE2\x96\xB2 ABOVE PL1 (est.)"; sc = C_AMBER; }
+        else if (pw && s->pkg_w >= s->pl1_w * 0.90 && s->util_total > 60)
+            { st = "\xE2\x96\xA0 NEAR PL1 (est.)"; sc = C_AMBER; }
+        else if (s->util_total < 10)
+            { st = "\xE2\x97\x8F IDLE";             sc = C_CYAN; }
+        else if (s->throttle_status_ok)
+            { st = "\xE2\x97\x8F NORMAL";           sc = C_GREEN; }
+        else
+            { st = "\xE2\x97\x8F STATUS N/A";       sc = C_DIM; }
+    }
+    *col = sc;
+    return st;
+}
+
 static void draw_power(const CpuSnapshot *s, const Ui *u, double t, int y, int h)
 {
     int x = X_R;
@@ -742,28 +784,8 @@ static void draw_power(const CpuSnapshot *s, const Ui *u, double t, int y, int h
     }
     if (act && s->pl_ok) { snprintf(b, sizeof b, "%+.0f W", s->pl2_w - s->pkg_w); kvw(rx, y + 4, rw, "HEADROOM", C_LABEL, b, C_TEXT); }
     else                   kvw(rx, y + 4, rw, "HEADROOM", C_LABEL, "--", C_DIM);
-    const char *st = "--"; RGB sc = C_DIM;
-    if (s->valid) {
-        bool pw = s->power_ok && s->pl_ok;
-        if (s->throttle_status_ok && s->thermal_throttling)
-            { st = "\xE2\x96\xB2 THERMAL THROTTLE"; sc = C_RED; }
-        else if (s->throttle_event_recent)
-            { st = "\xE2\x96\xA0 RECENT THERMAL EVENT"; sc = C_RED; }
-        else if (s->throttle_status_ok && s->power_limit_active)
-            { st = "\xE2\x96\xB2 POWER LIMIT ACTIVE"; sc = C_MAG; }
-        else if (pw && s->pkg_w >= s->pl2_w * 0.98)
-            { st = "\xE2\x96\xB2 NEAR PL2 (est.)"; sc = C_MAG; }
-        else if (pw && s->pkg_w > s->pl1_w * 1.02)
-            { st = "\xE2\x96\xB2 ABOVE PL1 (est.)"; sc = C_AMBER; }
-        else if (pw && s->pkg_w >= s->pl1_w * 0.90 && s->util_total > 60)
-            { st = "\xE2\x96\xA0 NEAR PL1 (est.)"; sc = C_AMBER; }
-        else if (s->util_total < 10)
-            { st = "\xE2\x97\x8F IDLE";             sc = C_CYAN; }
-        else if (s->throttle_status_ok)
-            { st = "\xE2\x97\x8F NORMAL";           sc = C_GREEN; }
-        else
-            { st = "\xE2\x97\x8F STATUS N/A";       sc = C_DIM; }
-    }
+    RGB sc = C_DIM;
+    const char *st = cpu_state_text(s, &sc);
     kvw(rx, y + 5, rw, "STATE", C_LABEL, st, sc);
 
     /* power bar with PL1 / PL2 markers */
@@ -824,7 +846,7 @@ static void render(const CpuSnapshot *s, const Ui *u, double t)
 {
     g_amt = (float)u->amt;
     fb_clear();
-    draw_title(s, t);
+    draw_title(s, t, W);
     draw_thermo(s, u, t);
     draw_bus(u);
     draw_cpu(s, u, t);
@@ -859,6 +881,165 @@ static void render(const CpuSnapshot *s, const Ui *u, double t)
            show_threads ? "cores" : "threads", g_cfg.interval);
     if (s->valid && !s->power_ok)
         text_r(X_R + W_R - 3, H - 1, C_AMBER, 0, " watts need root (RAPL) ");
+}
+
+/* ================================================== compact view (small window)
+ * Used when the window is smaller than the full W x H canvas. It draws into the
+ * top-left w x h cells of the canvas, so every number the full view shows is
+ * still here, just as bars and a core list instead of the artwork. */
+
+#define CB_LBL 1                  /* label column            */
+#define CB_BAR 8                  /* bar starts here         */
+#define CB_VAL 22                 /* width of the value column on the right */
+
+static void cb_row(int w, int y, const char *label, double frac, const RGB *st, int ns,
+                   const char *val, RGB vc)
+{
+    text_l(CB_LBL, y, C_LABEL, 1, "%s", label);
+    hbar(CB_BAR, y, w - (CB_BAR + CB_VAL + 2), frac, st, ns);
+    text_r(w - 2, y, vc, 1, "%s", val);
+}
+
+static void cb_rule(int w, int y, bool colour)
+{
+    for (int x = 0; x < w; x++)
+        put(x, y, 0x2500, colour ? grad(G_TITLE, NSTOP(G_TITLE), (double)x / w) : C_FRAME, 0);
+}
+
+static void draw_title_compact(const CpuSnapshot *s, double t, int w)
+{
+    static const char *ttl = "CPU//MON";
+    put(0, 0, 0x258C, C_CYAN, 1);
+    for (int i = 0; ttl[i]; i++) put(2 + i, 0, (unsigned char)ttl[i], grad(G_TITLE, NSTOP(G_TITLE), i / 8.0), 1);
+    int maxn = w - 12 - 14;
+    if (maxn > 0) text_l(12, 0, C_LABEL, 0, "%.*s", maxn, s->name);
+    if (!s->valid)           text_r(w - 1, 0, C_AMBER, 1, "\xE2\x97\x90 SYNCING");
+    else if (s->turbo_known) {
+        if (s->turbo_on) text_r(w - 1, 0, mix(C_AMBER, C_WHITE, (0.6 + 0.4 * sin(t * 4.0)) * 0.4), 1, "\xE2\x96\xB2 TURBO ON");
+        else             text_r(w - 1, 0, C_LABEL, 1, "\xE2\x96\xBC TURBO OFF");
+    }
+    cb_rule(w, 1, true);
+}
+
+/* Core list: header at y0, items below it down to (not including) y1.
+ * Hybrid CPUs get P on the left and E on the right; anything that does not
+ * fit is folded into a "+N more" cell. */
+static void cb_cores(const CpuSnapshot *s, const Ui *u, int w, int y0, int y1, bool show_threads)
+{
+    int rows = y1 - y0 - 1;
+    if (rows < 1) return;
+    bool two = s->hybrid && s->grp_ncore[0] > 0 && s->grp_ncore[1] > 0;
+    int ngrp = two ? 2 : 1, gw = two ? w / 2 : w;
+
+    for (int gi = 0; gi < ngrp; gi++) {
+        int g = two ? gi : (s->grp_ncore[0] > 0 ? 0 : 1);
+        const RGB *gr = g ? G_ECORE : G_PCORE;
+        int gx = gi * gw;
+        CoreItem items[MAX_CPU];
+        int n = build_core_items(s, u, g, show_threads, items);
+
+        double mx = s->grp_max_mhz[g], avg = 0;
+        int navg = 0;
+        for (int k = 0; k < n; k++) if (items[k].mhz > 0) { avg += items[k].mhz; navg++; }
+        if (navg) avg /= navg;
+
+        int hx = gx + 1;
+        hx += text_l(hx, y0, grad(gr, 5, 0.6), 1, "%s", core_title(s, g, show_threads));
+        hx += text_l(hx, y0, C_LABEL, 0, " MAX ");
+        if (s->valid && mx > 0) hx += text_l(hx, y0, C_CYAN, 1, "%.0f", mx);
+        else                    hx += text_l(hx, y0, C_DIM, 0, "--");
+        hx += text_l(hx, y0, C_LABEL, 0, " AVG ");
+        if (s->valid && navg > 0) text_l(hx, y0, C_TEXT, 1, "%.0f", avg);
+        else                      text_l(hx, y0, C_DIM, 0, "--");
+
+        int cols = (gw - 2) / 21; if (cols < 1) cols = 1;
+        int cwid = (gw - 2) / cols;
+        int bw = cwid - 10; if (bw < 6) bw = 6;
+        int cap = rows * cols;
+        int show = n > cap ? cap - 1 : n;
+        for (int k = 0; k < show; k++) {
+            int cx = gx + 1 + (k % cols) * cwid, cy = y0 + 1 + k / cols;
+            const CoreItem *it = &items[k];
+            double f = it->f;
+            text_l(cx, cy, mix(C_DIM, grad(gr, 5, 0.6), clamp01(f * 1.2)), 1, "%-3s", it->lbl);
+            hbar(cx + 4, cy, bw, f, gr, 5);
+            if (s->valid && it->mhz > 0) text_r(cx + bw + 8, cy, mix(C_LABEL, C_TEXT, f), f > 0.8, "%4.0f", it->mhz);
+            else                         text_r(cx + bw + 8, cy, C_DIM, 0, "--");
+        }
+        if (n > show && cap > 0) {
+            int cx = gx + 1 + (show % cols) * cwid, cy = y0 + 1 + show / cols;
+            text_l(cx, cy, C_DIM, 0, "+%d more", n - show);
+        }
+    }
+}
+
+static void render_compact(const CpuSnapshot *s, const Ui *u, double t, int w, int h)
+{
+    char b[64];
+    bool act = s->valid;
+    g_amt = (float)u->amt;
+    fb_clear();
+    draw_title_compact(s, t, w);
+
+    /* usage */
+    double avg = 0; int na = 0;
+    for (int c = 0; c < s->ncore; c++) if (s->core_mhz[c] > 0) { avg += s->core_mhz[c]; na++; }
+    if (act && na) snprintf(b, sizeof b, "%d%% %dC/%dT %.1fGHz", (int)lround(clampd(u->util_disp, 0, 100)),
+                            s->ncore, s->ncpu, avg / na / 1000.0);
+    else if (act)  snprintf(b, sizeof b, "%d%%", (int)lround(clampd(u->util_disp, 0, 100)));
+    else           snprintf(b, sizeof b, "--");
+    cb_row(w, 2, "CPU", u->f_util, G_LOAD, NSTOP(G_LOAD), b, C_TEXT);
+
+    /* temperature */
+    if (act && s->temp_ok) snprintf(b, sizeof b, "%.0f\xC2\xB0""C  Tj %.0f", u->temp_disp, s->tjmax_c);
+    else                   snprintf(b, sizeof b, "--");
+    cb_row(w, 3, "TEMP", u->f_temp, G_TEMP, NSTOP(G_TEMP), b, C_TEXT);
+
+    /* package power, with the PL1 / PL2 marks on the bar */
+    RGB pc = C_TEXT;
+    if (act && s->power_ok) {
+        if (s->pl_ok) snprintf(b, sizeof b, "%.0f W  PL %.0f/%.0f", u->pow_disp, s->pl1_w, s->pl2_w);
+        else          snprintf(b, sizeof b, "%.0f W", u->pow_disp);
+    } else if (act) { snprintf(b, sizeof b, "needs root (RAPL)"); pc = C_AMBER; }
+    else            snprintf(b, sizeof b, "--");
+    cb_row(w, 4, "POWER", u->f_pow, G_POW, NSTOP(G_POW), b, pc);
+    if (act && s->pl_ok) {
+        int bw = w - (CB_BAR + CB_VAL + 2);
+        double sc_w = pow_scale(s);
+        int p1 = (int)lround(clamp01(s->pl1_w / sc_w) * (bw - 1)), p2 = (int)lround(clamp01(s->pl2_w / sc_w) * (bw - 1));
+        put(CB_BAR + p1, 4, 0x2502, C_CYAN, 1);
+        put(CB_BAR + p2, 4, 0x2502, C_MAG, 1);
+    }
+
+    /* fan */
+    if (act && s->fan_ok) snprintf(b, sizeof b, "%.0f%%  %.0f RPM", s->fan_duty_pct, s->fan_rpm);
+    else                  snprintf(b, sizeof b, "--");
+    cb_row(w, 5, "FAN", u->f_duty, G_DUTY, NSTOP(G_DUTY), b, C_TEXT);
+
+    /* memory */
+    if (act && s->ram_total_gb > 0) snprintf(b, sizeof b, "%.1f / %.1f GB", s->ram_used_gb, s->ram_total_gb);
+    else                            snprintf(b, sizeof b, "--");
+    cb_row(w, 6, "RAM", u->f_ram, G_RAM, NSTOP(G_RAM), b, C_TEXT);
+
+    cb_rule(w, 7, false);
+
+    /* governor / EPP on the left, package state on the right */
+    {
+        char gl[80];
+        int maxl = w - 2 - 24 - 2;
+        snprintf(gl, sizeof gl, "%s \xC2\xB7 %s", s->governor[0] ? s->governor : "?", s->epp[0] ? s->epp : "-");
+        if (utf8_len(gl) > maxl) snprintf(gl, sizeof gl, "%s", s->governor[0] ? s->governor : "?");
+        text_l(1, 8, C_DIM, 0, "%s", gl);
+        RGB sc = C_DIM;
+        const char *st = cpu_state_text(s, &sc);
+        text_r(w - 2, 8, sc, 1, "%s", st);
+    }
+
+    bool show_threads = atomic_load(&g_show_threads) != 0;
+    cb_cores(s, u, w, 9, h - 1, show_threads);
+
+    text_l(1, h - 1, C_DIM, 0, "q quit \xC2\xB7 t %s \xC2\xB7 compact view", show_threads ? "cores" : "threads");
+    text_r(w - 2, h - 1, C_DIM, 0, "%dx%d for full view", W, H);
 }
 
 /* ===================================================================== DATA */
@@ -967,6 +1148,7 @@ static struct {
     char name[96];
     char temp_path[256], crit_path[256];
     char rapl[256];
+    char tcc_path[PATH_MAX];
 } T;
 
 static void clean_cpu_name(char *s)
@@ -1094,6 +1276,38 @@ static void find_rapl(void)
     closedir(powercap);
 }
 
+static void find_tcc_path(void)
+{
+    DIR *pci = opendir("/sys/bus/pci/devices");
+    if (!pci) return;
+    struct dirent *ent;
+    while (!T.tcc_path[0] && (ent = readdir(pci)) != NULL) {
+        if (ent->d_name[0] == '.') continue;
+        char p[PATH_MAX];
+        if (!sysfs_join(p, sizeof p, "/sys/bus/pci/devices", ent->d_name)) continue;
+        if (!sysfs_join(p, sizeof p, p, "tcc_offset_degree_celsius")) continue;
+        if (access(p, R_OK) == 0)
+            snprintf(T.tcc_path, sizeof T.tcc_path, "%s", p);
+    }
+    closedir(pci);
+}
+
+static int read_live_prochot_c(int fallback_prochot_c)
+{
+    long long offset = -1;
+    if (T.tcc_path[0] && read_ll(T.tcc_path, &offset) && offset >= 0 && offset <= 63)
+        return 100 - (int)offset;
+
+    unsigned long long msr = 0;
+    if (read_msr(0, 0x1A2, &msr)) {
+        int target = (int)((msr >> 16) & 0xff);
+        int value = (int)((msr >> 24) & 0x3f);
+        if (target > 0 && target <= 125 && value < target)
+            return target - value;
+    }
+    return fallback_prochot_c;
+}
+
 static void topology_init(void)
 {
     memset(&T, 0, sizeof T);
@@ -1143,6 +1357,7 @@ static void topology_init(void)
     T.ncore = nseen;
     find_temp_sensor();
     find_rapl();
+    find_tcc_path();
 }
 
 /* Strip "-1" style garbage like [N/A]; returns kHz */
@@ -1226,12 +1441,15 @@ static void live_poll(CpuSnapshot *s)
     for (int c = 0; c < s->ncore; c++) { int g = s->core_group[c]; if (s->core_mhz[c] > peak[g]) peak[g] = s->core_mhz[c]; }
     for (int g = 0; g < 2; g++) s->grp_max_mhz[g] = lim[g] > peak[g] ? lim[g] : peak[g];   /* never let a bar overflow */
 
-    /* Shared detector reads TCC sysfs first and falls back to the MSR. */
-    int prochot_c = -1;
-    s->ec_code = cctl_live_ec_state(NULL, &prochot_c);
+    /* EC code comes strictly from the tuxedo_io cache; live PROCHOT reads
+     * the current TCC target (sysfs or MSR 0x1A2) and falls back to the
+     * EC-code table only when unavailable. */
+    int ec_prochot_c = -1;
+    s->ec_code = cctl_ec_code_from_cache(NULL, &ec_prochot_c);
+    int prochot_c = read_live_prochot_c(ec_prochot_c);
     s->prochot_c = 0;
     s->prochot_ok = false;
-    if (s->ec_code >= 0 && prochot_c > 0) {
+    if (prochot_c > 0) {
         s->prochot_c = prochot_c;
         s->prochot_ok = true;
     }
@@ -1462,11 +1680,10 @@ int cctl_cpumon(int argc, char **argv)
 
         int cols, rows;
         term_size(&cols, &rows);
-        if (cols != pc || rows != pr) { write_str("\x1b[2J"); pc = cols; pr = rows; }
-        if (cols < W || rows < H) {
-            char m[96];
-            int n = snprintf(m, sizeof m, "\x1b[H\x1b[0mTerminal too small: need %dx%d, have %dx%d ", W, H, cols, rows);
-            write_all(m, (size_t)n);
+        if (cols != pc || rows != pr) { write_str("\x1b[2J"); view_invalidate(); pc = cols; pr = rows; }
+        ViewLayout view = view_pick(cols, rows, CPUMON_MIN_W, CPUMON_MIN_H);
+        if (view.mode == VIEW_TOO_SMALL) {
+            view_too_small(cols, rows, CPUMON_MIN_W, CPUMON_MIN_H);
             sleep_s(0.2);
             continue;
         }
@@ -1475,9 +1692,10 @@ int cctl_cpumon(int argc, char **argv)
         pthread_mutex_lock(&g_lock); s = g_snap; pthread_mutex_unlock(&g_lock);
 
         ui_update(&ui, &s, dt);
-        render(&s, &ui, t - g_t0);
+        if (view.mode == VIEW_COMPACT) render_compact(&s, &ui, t - g_t0, view.cw, view.ch);
+        else                           render(&s, &ui, t - g_t0);
         b.n = 0;
-        emit_frame(&b, (cols - W) / 2, (rows - H) / 2, true);
+        view_emit(&b, &view);
         write_all(b.p, b.n);
 
         sleep_s(FRAME_SEC - (now_s() - t));

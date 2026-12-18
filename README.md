@@ -168,8 +168,9 @@ profile, fans, keyboard, battery limits and the active fan curve; restore the
 active curve last. Manual fan speeds are not saved.
 
 A running fan-curve worker returns fan control to the laptop before suspend and
-resumes the curve after wake (via logind when available; it also resumes when a
-monitored temperature rises above 85 °C).
+resumes the curve after wake (via logind when available, or through a
+suspend-aware clock when the wake signal is missed); after a thermal safety
+handoff it resumes once the monitored temperature drops below 90 °C.
 
 ---
 
@@ -202,8 +203,8 @@ your own with `cctl editconf` (see the
 | Battery & info | `bat`, `status`, `--version` |
 | Monitors | `cpumon`, `gpumon` |
 | Display | `rr`, `scale` |
-| CPU controls | `turbo`, `gov`, `epp`, `rapl` |
-| Snapshots | `snap` / `snapshot` (`save`, `restore`, `view`, `delete`) |
+| CPU controls | `turbo`, `gov`, `epp`, `rapl`, `tcc` |
+| Snapshots | `snap` / `snapshot` (`save`, `restore`, `view`, `delete`; bare `snap` lists saved snapshots) |
 | Panel & options | `gui`, `options` (streamed output, bare `cctl` default) |
 | Help & skill | `--help`, `--am` |
 

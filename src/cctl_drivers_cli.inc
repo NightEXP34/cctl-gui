@@ -14,15 +14,15 @@
  * ======================================================================== */
 
 #define DRIVERS_TARBALL     "drivers.tar.gz"
-#define DRIVERS_MIRROR_RAW  "https://raw.githubusercontent.com/bhusann/tuxedo-drivers-cctl-mirror/main/b21a1ea9c6f932240d7321b8d644a6e885e0b8aa3e406115bb878800021b5baf/drivers.tar.gz"
-#define DRIVERS_MIRROR_REPO "https://github.com/bhusann/tuxedo-drivers-cctl-mirror/blob/main/b21a1ea9c6f932240d7321b8d644a6e885e0b8aa3e406115bb878800021b5baf/drivers.tar.gz"
+#define DRIVERS_MIRROR_RAW  "https://raw.githubusercontent.com/bhusann/tuxedo-drivers-cctl-mirror/main/430d5f383b05a19932496eefd604c288454aba45f30410590c7e19ccca6edd1e/drivers.tar.gz"
+#define DRIVERS_MIRROR_REPO "https://github.com/bhusann/tuxedo-drivers-cctl-mirror/blob/main/430d5f383b05a19932496eefd604c288454aba45f30410590c7e19ccca6edd1e/drivers.tar.gz"
 /* SHA256 of drivers.tar.gz from the mirror repo, baked in at build time so
  * cctl only ever installs exactly these driver sources — a re-tarred or
  * swapped file with any other name/content is rejected. When the MIRROR's
  * drivers/ tree changes: re-tar deterministically, update THIS constant,
  * release a new cctl binary. (The driver sources
  * themselves live only in the mirror repo, not in this checkout.) */
-#define DRIVERS_SHA256      "b21a1ea9c6f932240d7321b8d644a6e885e0b8aa3e406115bb878800021b5baf"
+#define DRIVERS_SHA256      "430d5f383b05a19932496eefd604c288454aba45f30410590c7e19ccca6edd1e"
 
 /* Persistent driver cache: survives reboots so reinstall/uninstall works
  * offline with no tarball beside the binary and no typed path. /var/lib
@@ -502,13 +502,21 @@ static int cmd_mux(int argc, char **argv)
 {
     if (argc >= 3) {
         if (strcmp(argv[2], "switch") == 0) {
-            if (argc > 3)
-                return fail("Unexpected extra argument '%s'", argv[3]);
+            int noconfirm = 0;
+            for (int i = 3; i < argc; i++) {
+                if (strcmp(argv[i], "--noconfirm") == 0) {
+                    if (noconfirm)
+                        return fail("--noconfirm was specified more than once");
+                    noconfirm = 1;
+                } else {
+                    return fail("Unexpected extra argument '%s'", argv[i]);
+                }
+            }
             require_root(argc, argv);
-            return mux_switch();
+            return mux_switch(noconfirm);
         }
         cctl_stream_fprintf(stderr, "Error: Unknown mux subcommand '%s'\n", argv[2]);
-        cctl_stream_fprintf(stderr, "Usage: cctl mux  |  cctl mux switch\n");
+        cctl_stream_fprintf(stderr, "Usage: cctl mux  |  cctl mux switch [--noconfirm]\n");
         return 1;
     }
 
@@ -564,13 +572,13 @@ static const struct command commands[] = {
     { "fancurve",       0, cmd_fancurve,        SEC_FAN,       "[action] [name]",                  "Manage fan curves (alias: fanc; no arg: status & help)", NULL },
 
     /* Experimental fan controls */
-    { "fan",            0, cmd_fan,             SEC_EXPERIMENTAL, "silent [--nosafe]",                 "Quiet mode; applies silent/eco profile unless --nosafe", NULL },
+    { "fan",            0, cmd_fan,             SEC_EXPERIMENTAL, "silent [--nosafe]",                 "Quiet mode; applies silent profile unless --nosafe", NULL },
     { "fan",            0, cmd_fan,             SEC_EXPERIMENTAL, "<pct> --nosafe",                    "Set both fans to duty (25-100%)", NULL },
     { "fan",            0, cmd_fan,             SEC_EXPERIMENTAL, "cpu|gpu <pct> --nosafe",             "Set individual fan duty (25-100%)", NULL },
     { "fan",            0, cmd_fan,             SEC_EXPERIMENTAL, "cpu|gpu auto",                      "Restore individual fan to auto", NULL },
 
     /* GPU MUX */
-    { "mux",            0, cmd_mux,             SEC_MUX,       "[switch]",                        "Switch MUX mode (no arg: shows current mode)", NULL },
+    { "mux",            0, cmd_mux,             SEC_MUX,       "switch [--noconfirm]",            "Switch MUX mode (no arg: shows current mode)", NULL },
 
     /* Privacy */
     { "webcam",         1, cmd_webcam,          SEC_PRIVACY,   "[on|off]",                        "Toggle/set webcam", NULL },
@@ -606,6 +614,7 @@ static const struct command commands[] = {
     { "gov",            0, cmd_gov,             SEC_OVERRIDES, "<governor>",                       "Set a CPU frequency governor", NULL },
     { "epp",            0, cmd_epp,             SEC_OVERRIDES, "<value>",                          "Set CPU energy preference", NULL },
     { "rapl",           0, cmd_rapl,            SEC_OVERRIDES, "<pl1> <pl2>",                      "RAPL power limits (watts, use 'skip' to omit)", NULL },
+    { "tcc",            0, cmd_tcc,             SEC_OVERRIDES, "<target_c>",                       "Set max CPU temp limit in °C (37-100, e.g. 85 — not the offset; no arg: show current)", NULL },
 
     /* System */
     { "install",        0, cmd_install,         SEC_SYSTEM,    "[--force] [--noconfirm]",         "Install/upgrade system-wide + passwordless sudo", not_installed_systemwide },
@@ -709,7 +718,7 @@ static void print_help_command(const struct command *cmd,
 
 static void print_agent_skill(void)
 {
-    fwrite(cctl_skill_md, 1, sizeof(cctl_skill_md) - 1, stdout);
+    fwrite(cctl_skill_md, 1, (size_t)(cctl_skill_md_end - cctl_skill_md), stdout);
     fflush(stdout);
 }
 
@@ -934,7 +943,7 @@ int main(int argc, char **argv)
 
     if (strcmp(argv[1], "--version") == 0 || strcmp(argv[1], "-V") == 0 ||
         strcmp(argv[1], "-v") == 0) {
-        cctl_stream_printf("cctl %s\n", CCTL_VERSION);
+        cctl_stream_printf("CCTL - v%s\n", CCTL_VERSION);
         return 0;
     }
 

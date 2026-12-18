@@ -8,9 +8,10 @@
  * management. The visual GPU monitor uses POSIX threads and libm.
  *
  * Build:  make
- * Usage:  sudo ./cctl set <profile>
+ * Usage:  sudo ./cctl status
+ *         sudo ./cctl set <profile>
  *         sudo ./cctl fan <mode> [value]
- *         sudo ./cctl status
+ *         ./cctl help
  */
 
 #define _GNU_SOURCE
@@ -42,9 +43,9 @@
 #include <grp.h>
 #include <dbus/dbus.h>
 
-#define CCTL_VERSION      "5.5.2"
+#define CCTL_VERSION      "5.6"
 #ifndef CCTL_MICROVERSION
-#define CCTL_MICROVERSION 100155
+#define CCTL_MICROVERSION 100167
 #endif
 
 

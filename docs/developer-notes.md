@@ -17,6 +17,10 @@ otherwise, hardware observations refer to the tested Colorful Evol P15.
   target enables the optional NVIDIA management commands with `CCTL_NVIDIA`.
   Building requires `pkg-config` and the `dbus-1` development library for
   fan-curve suspend notifications; this does not require systemd as PID 1.
+- `cctl --am` prints `SKILL.md`, which `src/cctl_skill.inc` embeds verbatim at
+  compile time with the assembler's `.incbin` directive. There is no generated
+  file to keep in sync and no Python dependency; `SKILL.md` is a Makefile
+  prerequisite, so editing it rebuilds the binary.
 - `src/cctl_fancurve.inc` is included before snapshot and command handlers;
   its private worker and state helpers are available to those subsystems.
 
@@ -30,39 +34,60 @@ and permissions before atomically replacing `/var/lib/cctl/profiles.conf`.
 This uses cctl's installed passwordless sudo rule instead of nested
 `sudoedit`/`install` commands that would prompt separately for a password.
 
-### Live EC profile detection
+### EC profile detection (cache & self-recorded fallback)
 
-`cctl_live_ec_state()` reads the recognized TCC offset from processor thermal
-sysfs and falls back to the temperature-target MSR when needed. On the tested
-machine, the offsets map as follows:
+`cctl_ec_code_from_cache()` / `cctl_ec_code_lookup()` returns the EC profile
+code from the custom `tuxedo_io` cache first, and falls back to `cctl`'s
+self-recorded `/run/cctl/mode` (`ec_code=`) entry when a non-custom or official driver without
+the cache ioctl is installed. Neither source is a direct EC hardware read —
+both reflect the last profile written through `tuxedo_io` (or `cctl`) since
+boot/module load. The TCC offset is never used for EC identification anywhere,
+because it is manually changeable (`cctl tcc`); it is read only for the TCC
+Target display, the snapshot `tcc_target_c` field, `cpumon`'s live `PROCHOT`,
+and `cctl tcc` itself. On the tested machine, the EC codes map to PROCHOT
+temperatures as follows:
 
-| TCC offset | EC code | Profile | PROCHOT temperature |
-| ---: | ---: | --- | ---: |
-| 2°C | 2 | High performance | 98°C |
-| 13°C | 3 | Standard | 87°C |
-| 15°C | 1 | Powersave | 85°C |
-| 10°C | 0 | Silent | 90°C |
+| EC code | Profile | PROCHOT temperature |
+| ---: | --- | ---: |
+| 0 | Silent | 90°C |
+| 1 | Powersave | 85°C |
+| 2 | High performance | 98°C |
+| 3 | Standard | 87°C |
 
-`cctl status` prefers a recognized live TCC offset. It falls back to the
-`tuxedo_io` profile cache only when the offset cannot identify a profile. The
-cache records profile writes made through `tuxedo_io` since module load; it
-does not observe Fn-key, firmware, or other driver changes. A cache value of
-`-1` means unknown and is omitted from the status detail. Cache reads are
-version-gated because older drivers silently accept unknown ioctls.
+The `tuxedo_io` cache records profile writes made through `tuxedo_io` since
+module load; it does not observe Fn-key, firmware, or direct-EC changes. A
+cache reply of `-1` is a recognized cleared state (fresh boot/module reload,
+nothing written yet): `cctl status` shows Mode `EC default` and EC Code
+`unknown (fresh boot: tuxedo_io cache cleared)` (JSON mode `"EC default"`,
+`ec_code` null, `ec_code_source` = `tuxedo_io_cache_cleared`), and snapshots
+save `ec_profile_code=skip`. When the `tuxedo_io` cache ioctl is unavailable
+(older driver, other `tuxedo_io` fork without `R_CL_PERF_PROFILE`, or module
+not loaded), `cctl` falls back to the self-recorded `ec_code` in
+`/run/cctl/mode` (written on successful `set_gpu_profile()`, just like NVIDIA
+clock locks; JSON `ec_code_source` = `cctl_record`), and shows
+`unknown (no tuxedo_io cache or cctl record)` if nothing has been recorded yet.
+Custom `tuxedo_io` identification (`tuxedo_io_is_custom()`) checks the read-only
+`/sys/module/tuxedo_io/parameters/cctl_custom_driver` marker first, and falls
+back to the legacy `R_MOD_VERSION >= 0.3.10` check (`tuxedo_io_version_ok()`)
+so existing `0.3.10` driver installs remain compatible while preventing older
+drivers from silently accepting unknown ioctls; cache reads also use a `-2`
+sentinel so untouched buffers are treated as unavailable rather than cleared.
 
 The mode label in `cctl status` is inferred from the EC code and current CPU
-governor/EPP; it is not a separately stored EC mode. The runtime state file
-does not contain an EC profile code.
+governor/EPP; it is not a separately stored EC mode. `/run/cctl/mode` records
+NVIDIA clock locks and, as a fallback for drivers without `R_CL_PERF_PROFILE`,
+the last `ec_code` written through `cctl`.
 
-The profile names, TCC offsets, and trip temperatures above are specific to
-the tested EC and CPU. The load-test README uses the live
-`tcc_offset_degree_celsius` value; P-core and E-core frequencies there are in
-MHz.
+The profile names and PROCHOT temperatures above are specific to the
+tested EC and CPU. The load-test results document records the per-code
+TCC offsets and lists P-core and E-core frequencies in MHz.
 
 ### `cpumon` thermal state
 
-The `PROCHOT` value in JSON is inferred from the live EC/TCC state. The
-terminal `STATE` label does not classify temperature against those profile
+The `PROCHOT` value in JSON reads the live TCC target (`tcc_offset_degree_celsius`
+sysfs or `IA32_TEMPERATURE_TARGET` MSR `0x1A2`) and falls back to the cache EC
+code (table above) only when unavailable. The terminal `STATE` label does not
+classify temperature against those profile
 thresholds. It uses live hardware throttle flags when available and treats
 power readings near RAPL limits as estimates. Current classification order in
 `src/cctl_cpumon.c` is:
@@ -101,8 +126,14 @@ limits and do not prove that a limit caused throttling.
   steps are skipped so the curve retains fan control.
 - Snapshot restore sets fans to EC AUTO at the start before applying settings,
   even when a curve is active; `--nosafe` bypasses this initial AUTO step.
-  The snapshot's saved curve configuration is applied last. Code is in
-  `cctl_snapshot_restore()` and `cctl_snapshot_apply_fan_safety()`.
+  The snapshot's saved curve configuration is applied before the saved TCC
+  target, which is applied last (an EC code resets the firmware TCC offset).
+  Code is in `cctl_snapshot_restore()` and `cctl_snapshot_apply_fan_safety()`.
+- TCC targets outside 55–90 °C remain valid (37–100 °C) but warn on apply:
+  `tcc_warn_target()` in `set_tcc_target()` (and snapshot restore's
+  already-set path, plus profile/snapshot dry-run previews) warns that targets
+  below 55 °C may make the system unstable and targets above 90 °C (91–100 °C)
+  may cause the CPU to overheat.
 
 ### RAPL limits
 
@@ -132,6 +163,11 @@ limits and do not prove that a limit caused throttling.
   example wattages; limits vary by profile and hardware.
 - On the tested EC, the GPU fan duty in `FANINFO1` is stuck near 15%. Read GPU
   duty from the low byte of `FANINFO2` instead.
+- If the `tuxedo_io` duty readings are unavailable, status estimates duty from
+  EC tachometer RPM instead of treating EC byte `0xF4` as a duty value. CPU
+  estimates use the measured anchors 2356 RPM = 29% and 6696 RPM = 100%; GPU
+  estimates scale linearly to 100% at 6249 RPM. These are hardware-specific
+  approximations, clamped to 0–100%; direct `tuxedo_io` readings remain preferred.
 
 ## Fan Control
 
@@ -223,27 +259,30 @@ under `/var/lib/cctl/fancurves/`.
   uses the referenced profile file when available and format 2 skips curve
   state. Earlier formats have no saved battery mode. `--mask fancurve` skips
   saved curve state. At restore start, cctl always sets both fans to EC AUTO,
-  even when a curve is active. The target curve state is applied last.
+  even when a curve is active. The target curve state is applied before the
+  saved TCC target, which is applied last (format 6; earlier formats skip TCC).
   `--nosafe` bypasses the initial AUTO step; the older `--mask nosafe` form
   remains accepted but is deprecated. The `bat` mask skips charge mode and
   thresholds.
   Manual fan duties are not captured, and snapshots do not start automatically
   at boot.
 - The worker listens for login1 `PrepareForSleep` signals over the system D-Bus
-  and holds a delay inhibitor while active. On suspend it closes its armed
-  `tuxedo_io` descriptor, triggering the driver's EC-auto close recovery; on
-  resume it reacquires the inhibitor, reopens the driver, arms close recovery
-  again, and forces a fresh curve write. This works with systemd-logind or
-  elogind regardless of init system. If no login1-compatible manager is
-  available, the curve runs without suspend auto-restore and cctl notes that
-  when starting it.
-- After a suspend request, the worker stays in EC auto and polls temperatures
-  without writing fan duty. While the machine is actually suspended, user space
-  cannot run; polling continues once execution resumes. If the login1 wake
-  signal was missed, the worker resumes the curve when a valid CPU/GPU reading
-  exceeds `FANCURVE_SLEEP_RESUME_TEMP` (85 C). If the worker exits entirely,
-  the driver's close recovery leaves fans in EC auto; no detached worker can
-  resume after process exit.
+  and holds a delay inhibitor while active. On suspend it restores EC auto
+  explicitly, then closes its armed `tuxedo_io` descriptor so the driver's
+  close recovery runs as a second line of defence; on resume it reacquires the
+  inhibitor, reopens the driver, arms close recovery again, and forces a fresh
+  curve write. This works with systemd-logind or elogind regardless of init
+  system. If no login1-compatible manager is available, cctl refuses to start
+  a curve; `CCTL_FANCURVE_ALLOW_NO_LOGIND=1` opts into running without suspend
+  auto-restore on such systems.
+- After a suspend request, the worker stays in EC auto without writing fan duty.
+  While the machine is actually suspended, user space cannot run; the first
+  observation after resume is therefore known to be post-suspend. If the login1
+  wake signal was lost, a change in `CLOCK_BOOTTIME - CLOCK_MONOTONIC` resumes
+  the curve immediately, regardless of temperature. If the clock is
+  unavailable, the worker relies on login1's resume signal. If the worker exits
+  entirely, the driver's close recovery leaves fans in EC auto; no detached
+  worker can resume after process exit.
 - On the tested EC, the CPU fan-info temperature may read `1 C` immediately
   after resume. Treat that reading as invalid and use the CPU hwmon fallback
   before selecting the hottest temperature for the curve.
@@ -251,10 +290,17 @@ under `/var/lib/cctl/fancurves/`.
 ### EC profile cache
 
 `R_CL_PERF_PROFILE` reports the last performance profile written through
-`tuxedo_io` since module load, or `-1` when unknown. Fn-key, firmware, and
-other driver writes are outside this cache. `cctl status` uses a recognized
-live TCC-derived code first and the cache as a fallback; it omits cache data
-when the value is `-1`.
+`tuxedo_io` since module load (a driver-side cache, not a direct EC read), or
+`-1` when the cache is cleared (fresh boot/module load, nothing written yet).
+Fn-key, firmware, and direct-EC writes are outside this cache. Whenever
+`set_gpu_profile()` succeeds, `cctl` also self-records the EC code in
+`/run/cctl/mode` alongside NVIDIA clock locks. All EC identification — `cctl
+status`, snapshot save/restore, profile/turbo fan-safety, the RAPL PL1
+ceiling, and `cpumon` — goes through `cctl_ec_code_from_cache()` /
+`cctl_ec_code_lookup()`, preferring the `tuxedo_io` cache and falling back to
+`/run/cctl/mode` when a non-custom or official driver lacks `R_CL_PERF_PROFILE`. When both are
+absent (or `tuxedo_io` explicitly reports `-1`), it yields unknown in status
+and `skip` in snapshots, with no TCC-offset fallback anywhere.
 
 ## Keyboard Backlight Driver
 

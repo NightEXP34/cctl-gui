@@ -247,7 +247,7 @@ enum run_flags {
     RUN_RAW     = 1 << 2, /* inherit raw stdout/stdin (e.g. interactive editors) */
 };
 
-/* Unified process spawner: replaces run_cmd, run_cmd_silent, popen, system, and fork/pipe.
+/* Unified process spawner used by all external commands.
  * Returns process exit code (0 on success, non-zero or -1 on failure). */
 static int run(char *const argv[], int flags, char *out, size_t out_sz)
 {
@@ -424,6 +424,18 @@ static int cctl_confirm_delete(const char *label, const char *name)
 static void print_done(void)
 {
     stream_text("Done.", STREAM_DELAY_US);
+}
+
+/* Return 1 if argv[start..argc-1] contains --help, -h, or help. */
+static int args_has_help(int argc, char **argv, int start)
+{
+    for (int i = start; i < argc; i++) {
+        if (strcmp(argv[i], "--help") == 0 ||
+            strcmp(argv[i], "-h") == 0 ||
+            strcmp(argv[i], "help") == 0)
+            return 1;
+    }
+    return 0;
 }
 
 #define require_root(argc, argv) do { self_elevate(argc, argv); } while (0)
@@ -772,15 +784,15 @@ static int safe_atoi(const char *str, int *out)
 }
 
 /* ========================================================================
- * RUNTIME GPU CLOCK RECORD (/run/cctl/mode)
+ * RUNTIME MODE RECORD (/run/cctl/mode)
  * ========================================================================
- * This file records only NVIDIA core and memory clock locks. EC code and mode
- * are read live from the CPU's TCC offset; display scale is read live from
- * X11. `/run` is tmpfs, cleared on reboot, so this is runtime bookkeeping,
- * not a persistent snapshot.
+ * This file records NVIDIA core/memory clock locks and, as a fallback for
+ * drivers without the custom tuxedo_io cache ioctl, the last EC profile
+ * code written through cctl. `/run` is tmpfs, cleared on reboot, so this
+ * is runtime bookkeeping, not a persistent snapshot.
  *
  * /run/cctl is root-owned (0700); read paths refuse symlinks and updates
- * replace the file atomically so unprivileged users cannot spoof clock data. */
+ * replace the file atomically so unprivileged users cannot spoof data. */
 #ifndef MODE_FILE
 #define MODE_FILE "/run/cctl/mode"
 #endif
@@ -791,11 +803,13 @@ static int safe_atoi(const char *str, int *out)
 struct mode_runtime_data {
     int core_clock_known, core_clock_set, core_clock_min, core_clock_max;
     int mem_clock_known, mem_clock_set, mem_clock_min, mem_clock_max;
+    int ec_code; /* 0-3 when self-recorded by cctl; -1 = unset */
 };
 
 static void mode_runtime_init(struct mode_runtime_data *data)
 {
     memset(data, 0, sizeof(*data));
+    data->ec_code = -1;
 }
 
 static void mode_runtime_parse_clock(const char *line, int *known, int *set,
@@ -826,6 +840,17 @@ static void mode_runtime_write_clock(char *buf, size_t size, size_t *len,
         *len += (size_t)n;
 }
 
+static void mode_runtime_parse_ec_code(const char *value, int *ec_code)
+{
+    if (strcmp(value, "skip") == 0) {
+        *ec_code = -1;
+        return;
+    }
+    int code;
+    if (safe_atoi(value, &code) == 0 && code >= 0 && code <= 3)
+        *ec_code = code;
+}
+
 static int mode_runtime_read(struct mode_runtime_data *data)
 {
     mode_runtime_init(data);
@@ -849,6 +874,10 @@ static int mode_runtime_read(struct mode_runtime_data *data)
         mode_runtime_parse_clock(lines[1] + 7, &data->mem_clock_known,
                                  &data->mem_clock_set, &data->mem_clock_min,
                                  &data->mem_clock_max);
+        for (size_t i = 2; i < count; i++) {
+            if (strncmp(lines[i], "ec_code=", 8) == 0)
+                mode_runtime_parse_ec_code(lines[i] + 8, &data->ec_code);
+        }
     } else if (count >= 5) {
         /* Read old runtime files once so GPU locks survive a binary upgrade. */
         mode_runtime_parse_clock(lines[3], &data->core_clock_known,
@@ -873,7 +902,7 @@ static int mode_runtime_write(const struct mode_runtime_data *data)
     if (fd < 0) return -1;
     fchmod(fd, 0600);
 
-    char buf[128];
+    char buf[192];
     size_t len = 0;
     mode_runtime_write_clock(buf, sizeof(buf), &len, "core",
                              data->core_clock_known, data->core_clock_set,
@@ -881,6 +910,13 @@ static int mode_runtime_write(const struct mode_runtime_data *data)
     mode_runtime_write_clock(buf, sizeof(buf), &len, "memory",
                              data->mem_clock_known, data->mem_clock_set,
                              data->mem_clock_min, data->mem_clock_max);
+    {
+        int n = (data->ec_code >= 0 && data->ec_code <= 3)
+            ? snprintf(buf + len, sizeof(buf) - len, "ec_code=%d\n", data->ec_code)
+            : snprintf(buf + len, sizeof(buf) - len, "ec_code=skip\n");
+        if (n > 0 && (size_t)n < sizeof(buf) - len)
+            len += (size_t)n;
+    }
     size_t offset = 0;
     while (offset < len) {
         ssize_t written = write(fd, buf + offset, len - offset);
@@ -1170,14 +1206,25 @@ static int mode_record_nvidia_clock(int memory_clock, int is_set, int min, int m
     return mode_runtime_write(&data);
 }
 
-/* Live TCC detection is shared with the standalone CPU monitor object. */
-int cctl_live_ec_state(int *tcc_offset, int *prochot_c);
+static int mode_record_ec_code(int ec_code)
+{
+    struct mode_runtime_data data;
+    if (mode_runtime_read(&data) != 0)
+        mode_runtime_init(&data);
+    data.ec_code = (ec_code >= 0 && ec_code <= 3) ? ec_code : -1;
+    return mode_runtime_write(&data);
+}
 
-/* RAPL PL1 ceiling in watts: 45 normally; 90 only when live TCC detection
- * identifies EC profile code 2. */
+/* EC code from the tuxedo_io cache (or cctl's /run/cctl/mode fallback when
+ * a non-custom or official driver lacks the cache ioctl); -1 = cleared/unavailable. The TCC
+ * offset is never used to identify the EC code. */
+int cctl_ec_code_from_cache(int *cache_cleared, int *prochot_c);
+
+/* RAPL PL1 ceiling in watts: 45 normally; 90 only when the tuxedo_io
+ * cache identifies EC profile code 2. */
 static int rapl_pl1_ceiling(void)
 {
-    if (cctl_live_ec_state(NULL, NULL) == 2)
+    if (cctl_ec_code_from_cache(NULL, NULL) == 2)
         return 90;
     return 45;
 }
@@ -1398,7 +1445,7 @@ static int battery_pct(void)
 }
 
 /* Toggle the MUX to the opposite mode.  Returns 0 on success, 1 on error. */
-static int mux_switch(void)
+static int mux_switch(int noconfirm)
 {
     /* Preflight: NVRAM var must exist */
     if (access(MUX_VAR_PATH, F_OK) != 0) {
@@ -1438,15 +1485,17 @@ static int mux_switch(void)
     int target = (current == MUX_VAL_MSHYBRID) ? MUX_VAL_DGPU : MUX_VAL_MSHYBRID;
 
     /* Confirmation prompt */
-    cctl_stream_printf("Switch GPU MUX mode from %s%s%s to %s%s%s? [y/N] ",
-           mux_mode_color(current), mux_mode_str(current), C_RST,
-           mux_mode_color(target), mux_mode_str(target), C_RST);
-    fflush(stdout);
+    if (!noconfirm) {
+        cctl_stream_printf("Switch GPU MUX mode from %s%s%s to %s%s%s? [y/N] ",
+               mux_mode_color(current), mux_mode_str(current), C_RST,
+               mux_mode_color(target), mux_mode_str(target), C_RST);
+        fflush(stdout);
 
-    char ans[32] = {0};
-    if (!fgets(ans, sizeof(ans), stdin) || (ans[0] != 'y' && ans[0] != 'Y')) {
-        cctl_stream_printf("Aborted.\n");
-        return 0;
+        char ans[32] = {0};
+        if (!fgets(ans, sizeof(ans), stdin) || (ans[0] != 'y' && ans[0] != 'Y')) {
+            cctl_stream_printf("Aborted.\n");
+            return 0;
+        }
     }
 
     /* Clear immutability (kernel re-marks every var immutable on each boot) */
@@ -1486,13 +1535,13 @@ static int mux_switch(void)
     stream_printf(STREAM_DELAY_US, "%sReboot to apply.%s\n", C_YLW, C_RST);
     if (target == MUX_VAL_DGPU && has_display_support()) {
         stream_printf(STREAM_DELAY_US,
-               "X11 may start at 40 Hz after reboot; run 'cctl rr 165' to restore 165 Hz.\n");
+               "X11 may start at the lowest refresh rate after reboot; use 'cctl rr' to switch to a higher rate.\n");
     }
     g_stream_mode = prev_stream_mode;
     return 0;
 }
 
-/* Iterate /sys/devices/system/cpu/cpuN/<file> for all online CPUs */
+/* Iterate /sys/devices/system/cpu/cpuN/<file> for every CPU in sysfs */
 static int write_to_all_cpus(const char *suffix, const char *value)
 {
     DIR *d = opendir("/sys/devices/system/cpu");

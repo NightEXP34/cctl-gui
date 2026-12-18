@@ -3,8 +3,6 @@ cctl
 cctl-nvidia
 experimental
 testpuremodes
-setup_test_sudoers.sh
-remove_test_sudoers.sh
 *.o
 
 # Backups
@@ -17,6 +15,8 @@ remove_test_sudoers.sh
 
 # Local hardware research notes and generated dumps (not for the repo)
 docs/progress-findings.md
+docs/communityfork.md
+plan.md
 cctl-discovery.md
 src/inc-file.md
 

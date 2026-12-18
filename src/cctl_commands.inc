@@ -2,7 +2,8 @@
  * DISPLAY SCALING (xrandr --scale-from)
  * ======================================================================== */
 
-/* Implemented with the driver archive helpers in cctl_drivers_cli.inc. */
+/* Defined in cctl_drivers_cli.inc, which is included after this file;
+ * declared here for cmd_install(). */
 static int drivers_cache_warm(const char *binary_path, int *stale_cache);
 
 static int scale_set(const char *resolution)
@@ -71,7 +72,7 @@ static void scale_show_details(void)
 
 static int cmd_scale(int argc, char **argv)
 {
-    if (argc < 3) {
+    if (argc < 3 || args_has_help(argc, argv, 2)) {
         int prev = g_stream_mode;
         g_stream_mode = STREAM_MODE_LINE;
         g_stream_line = 0;
@@ -333,19 +334,70 @@ static int editconf_install_helper(const char *src, uid_t owner)
 
 #define EDITCONF_RULES \
     "# Custom profiles: one profile per line; use 'skip' to leave a setting unchanged.\n" \
-    "# Fields: name ec_profile_code turbo governor epp [pl1_watts pl2_watts [refresh_rate]]\n" \
-    "# name: letters, numbers, hyphen, or underscore; max 31; unique; not a built-in or 'eco'.\n" \
+    "# Fields: name ec_profile_code turbo governor epp [pl1_watts pl2_watts [refresh_rate [tcc_target_c]]]\n" \
+    "# name: letters, numbers, hyphen, or underscore; max 31; unique; not a built-in profile.\n" \
     "# ec_profile_code: 0-3 or 'skip'. turbo: 0, 1, or 'skip'.\n" \
     "# governor/epp: a value from 'cctl gov'/'cctl epp', or 'skip'.\n" \
     "# pl1_watts: 1-45 W (90 W with EC code 2 or EC 'skip'), or 'skip' to leave unchanged.\n" \
     "# pl2_watts: 1-115 W, greater than PL1, or 'skip'.\n" \
-    "# refresh_rate: a rate such as 165, lowest, highest, or 'skip'.\n" \
-    "# Rows have 5, 7, or 8 fields; at most 32 custom profiles; # comments are allowed.\n" \
+    "# refresh_rate: a rate such as 165, lowest, highest, or 'skip' (non-exact rates save as the nearest supported rate).\n" \
+    "# tcc_target_c: desired max CPU temperature in °C, 37-100 (e.g. 85 for 85°C — not the TCC offset; cctl writes offset 100 - target), or 'skip'.\n" \
+    "# Rows have 5, 7, 8, or 9 fields; at most 32 custom profiles; # comments are allowed.\n" \
     "# Agent mode:\n" \
     "#   cctl editconf --am\n" \
-    "#   cctl editconf --am --create <name> <ec> <turbo> <gov> <epp> <pl1> <pl2> <refresh>\n" \
-    "#   cctl editconf --am --delete <name> [<ec> <turbo> <gov> <epp> <pl1> <pl2> <refresh>]\n" \
+    "#   cctl editconf --am --create <name> <ec> <turbo> <gov> <epp> <pl1> <pl2> <refresh> <tcc>\n" \
+    "#   cctl editconf --am --delete <name> [<ec> <turbo> <gov> <epp> <pl1> <pl2> <refresh> <tcc>]\n" \
     "# Invalid rows are reported as: Invalid custom profile: line N: <reason>\n"
+
+static char *editconf_read_existing(char *err, size_t err_sz)
+{
+    errno = 0;
+    char *text = fc_read_text(USER_PROFILE_FILE, err, err_sz);
+    if (text) return text;
+    if (errno != ENOENT) return NULL;
+    text = strdup("");
+    if (!text) snprintf(err, err_sz, "out of memory");
+    return text;
+}
+
+/* Determine whether EDITCONF_RULES should be written at the top, and set
+ * *body_out to the preserved user content (stripping any outdated generated
+ * rules header so upgraded installs get the current comment block without
+ * losing user comments or existing profiles). */
+static int editconf_rules_body(const char *text, const char **body_out)
+{
+    static const char prefix[] = "# Custom profiles: one profile per line";
+    static const char end_v5[] = "# Invalid rows are reported as:";
+    static const char end_v4[] = "# example 3 1 powersave performance 40 60 144";
+
+    const char *p = text;
+    while (*p && isspace((unsigned char)*p)) p++;
+
+    if (strncmp(p, EDITCONF_RULES, sizeof(EDITCONF_RULES) - 1) == 0) {
+        *body_out = text;
+        return 0;
+    }
+    if (strncmp(p, prefix, sizeof(prefix) - 1) != 0) {
+        *body_out = text;
+        return 1;
+    }
+
+    const char *cur = p;
+    for (int i = 0; i < 24 && *cur == '#'; i++) {
+        const char *nl = strchr(cur, '\n');
+        const char *next = nl ? nl + 1 : cur + strlen(cur);
+        if (strncmp(cur, end_v5, sizeof(end_v5) - 1) == 0 ||
+            strncmp(cur, end_v4, sizeof(end_v4) - 1) == 0) {
+            *body_out = next;
+            return 1;
+        }
+        cur = next;
+    }
+
+    /* User-customized header starting with prefix: leave it untouched. */
+    *body_out = text;
+    return 0;
+}
 
 static int editconf_make_temp(char *tmp_path, size_t path_size)
 {
@@ -364,40 +416,20 @@ static int editconf_make_temp(char *tmp_path, size_t path_size)
     }
     if (fchmod(out, 0600) != 0) goto fail;
 
-    int in = open(USER_PROFILE_FILE, O_RDONLY | O_NOFOLLOW);
-    if (in >= 0) {
-        struct stat st;
-        if (fstat(in, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 ||
-            st.st_size > FANCURVE_FILE_MAX) {
-            close(in);
-            goto fail;
-        }
-        char buf[4096];
-        size_t total = 0;
-        for (;;) {
-            ssize_t n = read(in, buf, sizeof(buf));
-            if (n > 0) {
-                if ((size_t)n > FANCURVE_FILE_MAX - total) {
-                    close(in);
-                    errno = EFBIG;
-                    goto fail;
-                }
-                if (editconf_write_all(out, buf, (size_t)n) != 0) {
-                    close(in);
-                    goto fail;
-                }
-                total += (size_t)n;
-            } else if (n == 0) {
-                break;
-            } else if (errno != EINTR) {
-                close(in);
-                goto fail;
-            }
-        }
-        close(in);
-    } else if (errno == ENOENT) {
-        if (editconf_write_all(out, EDITCONF_RULES, sizeof(EDITCONF_RULES) - 1) != 0) goto fail;
-    } else {
+    char read_err[256];
+    char *old = editconf_read_existing(read_err, sizeof(read_err));
+    if (!old) goto fail;
+
+    const char *body = old;
+    int write_err = 0;
+    if (editconf_rules_body(old, &body))
+        write_err |= editconf_write_all(out, EDITCONF_RULES, sizeof(EDITCONF_RULES) - 1) != 0;
+    if (*body)
+        write_err |= editconf_write_all(out, body, strlen(body)) != 0;
+    int saved_errno = errno;
+    free(old);
+    if (write_err) {
+        errno = saved_errno;
         goto fail;
     }
 
@@ -408,8 +440,12 @@ static int editconf_make_temp(char *tmp_path, size_t path_size)
     return 0;
 
 fail:
-    close(out);
-    unlink(tmp_path);
+    {
+        int e = errno;
+        close(out);
+        unlink(tmp_path);
+        errno = e;
+    }
     return -1;
 }
 
@@ -443,23 +479,7 @@ static int editconf_agent_write(const char *text)
     return rc;
 }
 
-static char *editconf_read_existing(char *err, size_t err_sz)
-{
-    errno = 0;
-    char *text = fc_read_text(USER_PROFILE_FILE, err, err_sz);
-    if (text) return text;
-    if (errno != ENOENT) return NULL;
-    text = strdup("");
-    if (!text) snprintf(err, err_sz, "out of memory");
-    return text;
-}
 
-static int editconf_has_rules(const char *text)
-{
-    static const char prefix[] = "# Custom profiles: one profile per line";
-    while (*text && isspace((unsigned char)*text)) text++;
-    return strncmp(text, prefix, sizeof(prefix) - 1) == 0;
-}
 
 static int editconf_agent_field_safe(const char *value)
 {
@@ -488,13 +508,20 @@ static int editconf_finish_combined(FILE *out, char **combined, char **old,
 
 static int editconf_make_agent_line(int argc, char **argv, char *line, size_t line_sz)
 {
-    if (argc != 12)
-        return fail("Usage: cctl editconf --am --create <name> <ec> <turbo> <gov> <epp> <pl1> <pl2> <refresh>");
-    for (int i = 4; i < 12; i++) {
+    /* 9 fields (… <refresh> <tcc>), or the legacy 8-field form without
+     * <tcc>, which is stored with tcc 'skip'. */
+    if (argc != 12 && argc != 13)
+        return fail("Usage: cctl editconf --am --create <name> <ec> <turbo> <gov> <epp> <pl1> <pl2> <refresh> <tcc>");
+    for (int i = 4; i < argc; i++) {
         if (!editconf_agent_field_safe(argv[i]))
             return editconf_agent_error("arguments must be non-empty single fields without whitespace");
     }
-    int n = snprintf(line, line_sz, "%s %s %s %s %s %s %s %s\n",
+    int n;
+    if (argc == 13)
+        n = snprintf(line, line_sz, "%s %s %s %s %s %s %s %s %s\n",
+                     argv[4], argv[5], argv[6], argv[7], argv[8], argv[9], argv[10], argv[11], argv[12]);
+    else
+        n = snprintf(line, line_sz, "%s %s %s %s %s %s %s %s skip\n",
                      argv[4], argv[5], argv[6], argv[7], argv[8], argv[9], argv[10], argv[11]);
     if (n < 0 || (size_t)n >= line_sz)
         return editconf_agent_error("profile row is too long");
@@ -509,7 +536,123 @@ static int user_profile_fields_equal(const struct user_profile_fields *a,
            strcmp(a->governor, b->governor) == 0 &&
            strcmp(a->epp, b->epp) == 0 &&
            a->pl1 == b->pl1 && a->pl2 == b->pl2 &&
-           strcmp(a->refresh, b->refresh) == 0;
+           strcmp(a->refresh, b->refresh) == 0 &&
+           a->tcc_target == b->tcc_target;
+}
+
+/* Locate the 0-based field_idx whitespace-delimited token in line. */
+static int editconf_find_token(const char *line, int field_idx,
+                               const char **start_out, const char **end_out)
+{
+    const char *p = line;
+    for (int t = 0; t <= field_idx; t++) {
+        while (*p && isspace((unsigned char)*p)) p++;
+        if (!*p) return -1;
+        const char *start = p;
+        while (*p && !isspace((unsigned char)*p)) p++;
+        if (t == field_idx) {
+            *start_out = start;
+            *end_out = p;
+            return 0;
+        }
+    }
+    return -1;
+}
+
+/* Resolve any non-exact numeric refresh rates against the active internal
+ * panel once at save time, replacing "<rate>" with "<nearest>" in place.
+ * When notes_out is non-NULL, allocates a newline-terminated summary of each
+ * resolved change. Returns a newly allocated string if any line changed, or NULL. */
+static char *editconf_resolve_profiles_text(const char *text, char **notes_out)
+{
+    if (notes_out) *notes_out = NULL;
+    if (!text || !*text || !has_display_support())
+        return NULL;
+
+    int checked_x11 = 0, x11_ok = 0;
+    struct display_info dinfo;
+    char *out_buf = NULL;
+    size_t out_len = 0;
+    FILE *out = open_memstream(&out_buf, &out_len);
+    if (!out) return NULL;
+
+    char *notes_buf = NULL;
+    size_t notes_len = 0;
+    FILE *notes = notes_out ? open_memstream(&notes_buf, &notes_len) : NULL;
+
+    int changed = 0, write_failed = 0;
+    const char *p = text;
+    while (*p) {
+        const char *nl = strchr(p, '\n');
+        size_t raw_len = nl ? (size_t)(nl - p) : strlen(p);
+        size_t len = raw_len;
+        int has_cr = (len > 0 && p[len - 1] == '\r');
+        if (has_cr) len--;
+
+        int replaced = 0;
+        if (len > 0 && len <= 255) {
+            char line[256];
+            memcpy(line, p, len);
+            line[len] = '\0';
+            struct user_profile_fields pf;
+            char reason[256];
+            if (parse_user_profile_line(line, &pf, reason, sizeof(reason)) == 1 &&
+                pf.field_count >= 8 &&
+                strcmp(pf.refresh, "skip") != 0 &&
+                strcmp(pf.refresh, "lowest") != 0 &&
+                strcmp(pf.refresh, "highest") != 0) {
+                if (!checked_x11) {
+                    checked_x11 = 1;
+                    x11_ok = is_x11_xrandr_available(&dinfo) &&
+                             dinfo.internal && dinfo.rate_count > 0;
+                }
+                char resolved[32];
+                const char *tok_start = NULL, *tok_end = NULL;
+                if (x11_ok &&
+                    resolve_internal_refresh_rate_with_info(&dinfo, pf.refresh,
+                                                            resolved, sizeof(resolved)) == 1 &&
+                    editconf_find_token(line, 7, &tok_start, &tok_end) == 0) {
+                    size_t prefix_len = (size_t)(tok_start - line);
+                    size_t suffix_len = len - (size_t)(tok_end - line);
+                    size_t res_len = strlen(resolved);
+                    if (prefix_len + res_len + suffix_len <= 255) {
+                        if (fwrite(line, 1, prefix_len, out) != prefix_len ||
+                            fwrite(resolved, 1, res_len, out) != res_len ||
+                            fwrite(tok_end, 1, suffix_len, out) != suffix_len)
+                            write_failed = 1;
+                        if (has_cr && fputc('\r', out) == EOF)
+                            write_failed = 1;
+                        if (notes &&
+                            fprintf(notes,
+                                    "Refresh rate for '%s' changed to device supported value: %sHz -> %sHz\n",
+                                    pf.name, pf.refresh, resolved) < 0)
+                            write_failed = 1;
+                        replaced = 1;
+                        changed = 1;
+                    }
+                }
+            }
+        }
+        if (!replaced && raw_len > 0 && fwrite(p, 1, raw_len, out) != raw_len)
+            write_failed = 1;
+        if (nl && fputc('\n', out) == EOF)
+            write_failed = 1;
+        if (!nl) break;
+        p = nl + 1;
+    }
+
+    if (notes && fclose(notes) != 0)
+        write_failed = 1;
+    if (fclose(out) != 0 || write_failed || !changed || !out_buf) {
+        free(out_buf);
+        free(notes_buf);
+        return NULL;
+    }
+    if (notes_out)
+        *notes_out = notes_buf;
+    else
+        free(notes_buf);
+    return out_buf;
 }
 
 static int editconf_agent_create(int argc, char **argv)
@@ -520,48 +663,86 @@ static int editconf_agent_create(int argc, char **argv)
     if (validate_user_profiles_text(line, reason, sizeof(reason)) < 0)
         return editconf_agent_error("%s", reason);
 
+    /* Resolve non-exact refresh rate before sudo elevation strips DISPLAY. */
+    char resolved_rr[32];
+    char *notes = NULL;
+    char *resolved_line = editconf_resolve_profiles_text(line, &notes);
+    if (resolved_line) {
+        snprintf(line, sizeof(line), "%s", resolved_line);
+        free(resolved_line);
+        if (validate_user_profiles_text(line, reason, sizeof(reason)) < 0) {
+            free(notes);
+            return editconf_agent_error("%s", reason);
+        }
+        struct user_profile_fields tmp_pf;
+        if (parse_user_profile_line(line, &tmp_pf, reason, sizeof(reason)) == 1) {
+            snprintf(resolved_rr, sizeof(resolved_rr), "%s", tmp_pf.refresh);
+            argv[11] = resolved_rr;
+        }
+    }
+
+    if (geteuid() != 0 && notes) {
+        cctl_stream_printf("%s", notes);
+        free(notes);
+        notes = NULL;
+    }
+
     require_root(argc, argv);
 
     char err[256];
     char *old = editconf_read_existing(err, sizeof(err));
-    if (!old)
+    if (!old) {
+        free(notes);
         return fail("%s", err);
+    }
 
     char *combined = NULL;
     size_t combined_len = 0;
     FILE *out = open_memstream(&combined, &combined_len);
     if (!out) {
         free(old);
+        free(notes);
         return fail("Could not prepare custom profiles");
     }
     int write_failed = 0;
-    if (!editconf_has_rules(old) && fputs(EDITCONF_RULES, out) == EOF)
+    const char *body = old;
+    if (editconf_rules_body(old, &body) && fputs(EDITCONF_RULES, out) == EOF)
         write_failed = 1;
-    if (fputs(old, out) == EOF) write_failed = 1;
-    if (old[0] && old[strlen(old) - 1] != '\n' && fputc('\n', out) == EOF)
+    if (fputs(body, out) == EOF) write_failed = 1;
+    if (body[0] && body[strlen(body) - 1] != '\n' && fputc('\n', out) == EOF)
         write_failed = 1;
     if (fputs(line, out) == EOF) write_failed = 1;
-    if (editconf_finish_combined(out, &combined, &old, write_failed) != 0)
+    if (editconf_finish_combined(out, &combined, &old, write_failed) != 0) {
+        free(notes);
         return fail("Could not prepare custom profiles");
+    }
 
     if (validate_user_profiles_text(combined, reason, sizeof(reason)) < 0) {
         free(combined);
+        free(notes);
         return editconf_agent_error("%s", reason);
     }
 
     int rc = editconf_agent_write(combined);
     free(combined);
-    if (rc != 0) return rc;
+    if (rc != 0) {
+        free(notes);
+        return rc;
+    }
     cctl_stream_printf("Created custom profile '%s'.\n", argv[4]);
+    if (notes) {
+        cctl_stream_printf("%s", notes);
+        free(notes);
+    }
     return 0;
 }
 
 static int editconf_agent_delete(int argc, char **argv)
 {
-    int full = argc == 12;
+    int full = argc == 12 || argc == 13;
     int name_only = argc == 5;
     if (!full && !name_only)
-        return fail("Usage: cctl editconf --am --delete <name> [<ec> <turbo> <gov> <epp> <pl1> <pl2> <refresh>]");
+        return fail("Usage: cctl editconf --am --delete <name> [<ec> <turbo> <gov> <epp> <pl1> <pl2> <refresh> <tcc>]");
 
     char target_line[512];
     struct user_profile_fields target;
@@ -598,7 +779,10 @@ static int editconf_agent_delete(int argc, char **argv)
     }
 
     int found = 0, mismatch = 0, write_failed = 0;
-    const char *p = old;
+    const char *body = old;
+    if (editconf_rules_body(old, &body) && fputs(EDITCONF_RULES, out) == EOF)
+        write_failed = 1;
+    const char *p = body;
     while (*p) {
         const char *nl = strchr(p, '\n');
         size_t len = nl ? (size_t)(nl - p) : strlen(p);
@@ -685,6 +869,7 @@ static int cmd_editconf(int argc, char **argv)
         return fail("Could not prepare a temporary custom-profile file: %s", strerror(errno));
 
     int rc;
+    char *edited = NULL;
     for (;;) {
         char edit_err[256];
         rc = cctl_run_editor_as_user(temp, edit_err, sizeof(edit_err));
@@ -694,17 +879,15 @@ static int cmd_editconf(int argc, char **argv)
         }
 
         char read_err[256];
-        char *edited = fc_read_text(temp, read_err, sizeof(read_err));
+        edited = fc_read_text(temp, read_err, sizeof(read_err));
         if (!edited) {
             unlink(temp);
             return fail("Could not validate custom profiles: %s", read_err);
         }
         char profile_err[256];
         if (validate_user_profiles_text(edited, profile_err,
-                                        sizeof(profile_err)) == 0) {
-            free(edited);
+                                        sizeof(profile_err)) == 0)
             break;
-        }
 
         cctl_stream_fprintf(stderr, "%sInvalid custom profile:%s %s\n",
                             C_RED, C_RST, profile_err);
@@ -719,26 +902,60 @@ static int cmd_editconf(int argc, char **argv)
             return fail("No changes saved.");
         }
         free(edited);
+        edited = NULL;
+    }
+
+    char *notes = NULL;
+    char *resolved = editconf_resolve_profiles_text(edited, &notes);
+    free(edited);
+    if (resolved) {
+        char profile_err[256];
+        if (validate_user_profiles_text(resolved, profile_err, sizeof(profile_err)) == 0) {
+            int tfd = open(temp, O_WRONLY | O_TRUNC | O_NOFOLLOW);
+            if (tfd < 0 || editconf_write_all(tfd, resolved, strlen(resolved)) != 0 ||
+                close(tfd) != 0) {
+                if (tfd >= 0) close(tfd);
+                free(resolved);
+                free(notes);
+                unlink(temp);
+                return fail("Could not write resolved custom profiles");
+            }
+        } else {
+            free(notes);
+            notes = NULL;
+        }
+        free(resolved);
     }
 
     if (geteuid() == 0) {
         rc = editconf_install_helper(temp, cctl_invoking_uid());
         unlink(temp);
-        if (rc == 0) cctl_stream_printf("Saved custom profiles to %s\n", USER_PROFILE_FILE);
+        if (rc == 0) {
+            cctl_stream_printf("Saved custom profiles to %s\n", USER_PROFILE_FILE);
+            if (notes) cctl_stream_printf("%s", notes);
+        }
+        free(notes);
         return rc;
     }
 
     char exe[PATH_MAX];
     if (get_self_exe(exe, sizeof(exe)) < 0) {
+        free(notes);
         unlink(temp);
         return fail("Could not determine the cctl binary path");
     }
     char *const install_args[] = { "sudo", exe, "editconf", "__install", temp, NULL };
     rc = run(install_args, RUN_RAW, NULL, 0);
     unlink(temp);
-    if (rc != 0)
+    if (rc != 0) {
+        free(notes);
         return fail("Could not save custom profiles (installer exited with status %d)", rc);
+    }
     cctl_stream_printf("Saved custom profiles to %s\n", USER_PROFILE_FILE);
+    if (notes) {
+        cctl_stream_printf("%s", notes);
+        free(notes);
+    }
     return 0;
 }
 
@@ -775,9 +992,7 @@ static int cmd_set_impl(int argc, char **argv)
         cctl_stream_fprintf(stderr, "Error: Unknown profile '%s'\n", profile);
         cctl_stream_fprintf(stderr, "Valid profiles: ");
         for (size_t i = 0; i < sizeof(PROFILES) / sizeof(PROFILES[0]); i++) {
-            const char *name = strcmp(PROFILES[i].name, "silent") == 0
-                             ? "silent/eco" : PROFILES[i].name;
-            cctl_stream_fprintf(stderr, "%s%s", name,
+            cctl_stream_fprintf(stderr, "%s%s", PROFILES[i].name,
                     i + 1 < sizeof(PROFILES) / sizeof(PROFILES[0]) ? ", " : "\n");
         }
         for (int i = 0; i < user_profile_count; i++)
@@ -787,8 +1002,7 @@ static int cmd_set_impl(int argc, char **argv)
     }
 
     if (dry_run) {
-        stream_printf(STREAM_DELAY_US, "Dry run: profile %s\n",
-                      strcmp(p->name, "silent") == 0 ? "silent/eco" : p->name);
+        stream_printf(STREAM_DELAY_US, "Dry run: profile %s\n", p->name);
         if (p->gpu_profile >= 0)
             stream_printf(STREAM_DELAY_US, "  EC profile code: %s (%d)\n", gpu_profile_name(p->gpu_profile), p->gpu_profile);
         else stream_printf(STREAM_DELAY_US, "  EC profile code: --\n");
@@ -806,6 +1020,19 @@ static int cmd_set_impl(int argc, char **argv)
         } else {
             stream_printf(STREAM_DELAY_US, "  RAPL limits: unchanged (use cctl rapl to change them)\n");
         }
+        if (tcc_target_valid(p->tcc_target_c)) {
+            stream_printf(STREAM_DELAY_US, "  TCC target: %d°C (offset %d) (preview only)\n",
+                   p->tcc_target_c, tcc_offset_from_target(p->tcc_target_c));
+            tcc_warn_target(p->tcc_target_c);
+        } else if (p->gpu_profile >= 0) {
+            int ec_tcc = status_prochot_temp_from_ec_code(p->gpu_profile);
+            if (ec_tcc > 0)
+                stream_printf(STREAM_DELAY_US, "  TCC target: reset to EC profile default (%d°C) (use cctl tcc afterwards to override)\n", ec_tcc);
+            else
+                stream_printf(STREAM_DELAY_US, "  TCC target: reset to EC profile default (use cctl tcc afterwards to override)\n");
+        } else {
+            stream_printf(STREAM_DELAY_US, "  TCC target: unchanged (use cctl tcc to change it)\n");
+        }
         if (p->rr && *p->rr && strcmp(p->rr, "skip") != 0 && has_display_support()) {
             int lowest = strcmp(p->rr, "lowest") == 0;
             int highest = strcmp(p->rr, "highest") == 0;
@@ -820,16 +1047,26 @@ static int cmd_set_impl(int argc, char **argv)
                         stream_printf(STREAM_DELAY_US, "  Refresh rate: %sHz (preview only)\n", dinfo.available_rates[idx]);
                 }
             } else {
-                stream_printf(STREAM_DELAY_US, "  Refresh rate: %sHz (preview only)\n", p->rr);
+                char rr_label[48];
+                profile_rr_label(p->rr, rr_label, sizeof(rr_label));
+                stream_printf(STREAM_DELAY_US, "  Refresh rate: %s (preview only)\n", rr_label);
             }
         }
         struct fancurve_state curve_st;
         int curve_active = fc_any_active(&curve_st);
-        if (profile_requires_fan_auto(p) && !nosafe) {
-            if (curve_active)
-                stream_printf(STREAM_DELAY_US, "  Fans: left to the active fan curve (auto safety skipped)\n");
-            else
-                stream_printf(STREAM_DELAY_US, "  Fans: restore automatic control (safety default)\n");
+        if (!nosafe) {
+            errno = 0;
+            int needs_auto = profile_requires_fan_auto(p);
+            int ec_perm_denied = !needs_auto && p->gpu_profile < 0 && p->turbo == 1 &&
+                                 (errno == EACCES || errno == EPERM);
+            if (needs_auto) {
+                if (curve_active)
+                    stream_printf(STREAM_DELAY_US, "  Fans: left to the active fan curve (auto safety skipped)\n");
+                else
+                    stream_printf(STREAM_DELAY_US, "  Fans: restore automatic control (safety default)\n");
+            } else if (ec_perm_denied) {
+                stream_printf(STREAM_DELAY_US, "  Fans: automatic fan-safety check unavailable without root (run with sudo to check EC code)\n");
+            }
         }
         if (strcmp(p->name, "max") == 0) {
             int prev = g_stream_mode;
@@ -924,7 +1161,7 @@ static int cmd_fan(int argc, char **argv)
         cctl_stream_printf("  %s%-18s%s Automatic EC fan control for both fans\n", C_CYN, "auto", C_RST);
         cctl_stream_printf("  %s%-18s%s Full 100%% fan speed\n", C_CYN, "max", C_RST);
         if (experimental_enabled) {
-            cctl_stream_printf("  %s%-18s%s Quiet mode (forces silent/eco profile; bypass with --nosafe)\n", C_CYN, "silent", C_RST);
+            cctl_stream_printf("  %s%-18s%s Quiet mode (forces silent profile; bypass with --nosafe)\n", C_CYN, "silent", C_RST);
             cctl_stream_printf("  %s%-18s%s Set both fans to duty 25-100%% (requires --nosafe)\n", C_CYN, "<pct>", C_RST);
             cctl_stream_printf("  %s%-18s%s Set CPU fan duty (25-100%% --nosafe) or 'auto'\n", C_CYN, "cpu <pct|auto>", C_RST);
             cctl_stream_printf("  %s%-18s%s Set GPU fan duty (25-100%% --nosafe) or 'auto'\n", C_CYN, "gpu <pct|auto>", C_RST);
@@ -1001,7 +1238,7 @@ static int cmd_fan(int argc, char **argv)
         rc = fan_max_all();
     } else if (strcmp(mode, "silent") == 0) {
         if (!nosafe) {
-            stream_printf(STREAM_DELAY_US, "Applying: silent/eco profile (safety default for silent fans; use --nosafe to bypass)...\n");
+            stream_printf(STREAM_DELAY_US, "Applying: silent profile (safety default for silent fans; use --nosafe to bypass)...\n");
             profile_silent();
         }
         stream_printf(STREAM_DELAY_US, "Setting both fans to SILENT...\n");
@@ -1112,8 +1349,8 @@ static int cmd_turbo(int argc, char **argv)
 
     require_root(argc, argv);
 
-    int live_ec_code = enabled ? cctl_live_ec_state(NULL, NULL) : -1;
-    if (enabled && !nosafe && ec_profile_needs_fan_auto(live_ec_code)) {
+    int cache_ec_code = enabled ? cctl_ec_code_from_cache(NULL, NULL) : -1;
+    if (enabled && !nosafe && ec_profile_needs_fan_auto(cache_ec_code)) {
         struct fancurve_state curve_st;
         if (fc_is_running(&curve_st)) {
             fc_warn_active(&curve_st);
@@ -1318,6 +1555,48 @@ static int cmd_rapl(int argc, char **argv)
     /* Pass ≤ 0 to skip (set_rapl_limits treats pl1_w ≤ 0 as skip) */
     int rc = set_rapl_limits(skip_pl1 ? -1 : pl1, skip_pl2 ? -1 : pl2,
                              pl1_cap);
+    if (rc == 0) print_done();
+    return rc;
+}
+
+static int cmd_tcc(int argc, char **argv)
+{
+    if (argc < 3) {
+        int prev = g_stream_mode;
+        g_stream_mode = STREAM_MODE_LINE;
+        g_stream_line = 0;
+        int target_c = -1;
+        if (read_tcc_target(&target_c) == 0)
+            cctl_stream_printf("%sCurrent TCC target:%s %s%d°C%s (offset %d)\n\n",
+                   C_YLW, C_RST, C_CYN, target_c, C_RST,
+                   tcc_offset_from_target(target_c));
+        cctl_stream_printf("%sUsage:%s %scctl tcc <target_c>%s\n",
+               C_BLD, C_RST, C_CYN_BLD, C_RST);
+        cctl_stream_printf("  %sEnter the desired max CPU temperature in °C (e.g. 85 for 85°C) — not the TCC offset.\n"
+               "  cctl calculates and writes the hardware offset (%d - target) automatically.\n"
+               "  Supported range: %d–%d°C; recommended range: %d–%d°C.%s\n",
+               C_DIM, TCC_TARGET_MAX_C,
+               TCC_TARGET_MIN_C, TCC_TARGET_MAX_C,
+               TCC_TARGET_RECOMMENDED_MIN_C, TCC_TARGET_RECOMMENDED_MAX_C, C_RST);
+        g_stream_mode = prev;
+        return 0;
+    }
+
+    if (argc > 3)
+        return fail("Unexpected extra argument '%s'", argv[3]);
+
+    int target_c;
+    if (safe_atoi(argv[2], &target_c) < 0 || !tcc_target_valid(target_c))
+        return fail("Invalid TCC target '%s' (use a temperature %d-%d)",
+                    argv[2], TCC_TARGET_MIN_C, TCC_TARGET_MAX_C);
+
+    char path[PATH_MAX];
+    if (find_tcc_offset_path(path, sizeof(path)) < 0)
+        return fail("TCC offset not available on this system (no %s sysfs file)",
+                    TCC_OFFSET_ATTR);
+
+    require_root(argc, argv);
+    int rc = set_tcc_target(target_c);
     if (rc == 0) print_done();
     return rc;
 }
@@ -1602,13 +1881,9 @@ static int cmd_bat(int argc, char **argv)
         return 0;
     }
 
-    /* Standard mode ignores custom charge thresholds. Keep "max" as a
-     * deprecated alias so existing scripts still work. */
-    if ((strcmp(argv[2], "standard") == 0 || strcmp(argv[2], "max") == 0) && argc == 3) {
+    /* Standard mode ignores custom charge thresholds. */
+    if (strcmp(argv[2], "standard") == 0 && argc == 3) {
         require_root(argc, argv);
-        if (strcmp(argv[2], "max") == 0)
-            cctl_stream_fprintf(stderr, "%sDeprecated:%s use 'cctl bat standard' instead of 'cctl bat max'.\n",
-                    C_YLW, C_RST);
         int rc = bat_set_charge_type("Standard");
         if (rc == 0)
             cctl_stream_printf("  Set battery charge mode: Standard\n");
@@ -1681,7 +1956,13 @@ static int sudoers_rule_for(const char *user, int all_users,
  * account. Blank input and EOF keep the safe default: the current user. */
 static int install_choose_sudo_scope(const char *user)
 {
+    int prev_mode = g_stream_mode;
+    int prev_line = g_stream_line;
+    g_stream_mode = STREAM_MODE_LINE;
+    g_stream_line = 0;
+
     char ans[32];
+    int rc = 0;
     for (;;) {
         stream_printf(STREAM_DELAY_US,
                       "Passwordless sudo scope:\n"
@@ -1691,15 +1972,24 @@ static int install_choose_sudo_scope(const char *user)
         fflush(stdout);
         if (!fgets(ans, sizeof(ans), stdin)) {
             stream_printf(STREAM_DELAY_US, "\nUsing current user only.\n");
-            return 0;
+            rc = 0;
+            break;
         }
         ans[strcspn(ans, "\r\n")] = '\0';
-        if (ans[0] == '\0' || strcmp(ans, "1") == 0)
-            return 0;
-        if (strcmp(ans, "2") == 0)
-            return 1;
+        if (ans[0] == '\0' || strcmp(ans, "1") == 0) {
+            rc = 0;
+            break;
+        }
+        if (strcmp(ans, "2") == 0) {
+            rc = 1;
+            break;
+        }
         stream_printf(STREAM_DELAY_US, "Please enter 1 or 2.\n");
     }
+
+    g_stream_mode = prev_mode;
+    g_stream_line = prev_line;
+    return rc;
 }
 
 static int cctl_uninstall_yes(const char *prompt)
@@ -2166,7 +2456,10 @@ static int cmd_install(int argc, char **argv)
     stream_printf(STREAM_DELAY_US, "\n%sDone.%s cctl is installed to /usr/local/bin/cctl and passwordless sudo is configured.\n",
            C_GRN, C_RST);
     stream_printf(STREAM_DELAY_US, "Privileged commands will auto-elevate seamlessly without needing any shell alias.\n");
-    if (!drivers_cached && stale_driver_cache)
+    if (drivers_cached && stale_driver_cache)
+        stream_printf(STREAM_DELAY_US, "%sNote:%s A new drivers cache was downloaded (replacing the old one). Reinstalling the drivers is recommended; use 'cctl drivers-manage' to reinstall.\n",
+               C_YLW, C_RST);
+    else if (!drivers_cached && stale_driver_cache)
         stream_printf(STREAM_DELAY_US, "%sNote:%s An older driver package remains in the cache. Run 'cctl drivers-manage' to refresh it; if its checksum does not match, update cctl first.\n",
                C_YLW, C_RST);
     else if (!drivers_cached)

@@ -40,11 +40,13 @@ Effect presets (single zone): `breathe` `breathe-cycle` `cycle` `flash` `flash-c
 ### Fan Control
 ```bash
 cctl fan auto|max               # Both fans: EC automatic / 100% full speed
-cctl fan silent [--nosafe]      # Quiet mode (forces silent/eco profile first; bypass with --nosafe)
+cctl fan silent [--nosafe]      # Quiet mode (forces silent profile first; bypass with --nosafe)
 cctl fan <pct> --nosafe         # Set both fans to duty cycle (25-100%, requires --nosafe)
 cctl fan cpu|gpu <pct> --nosafe # Set individual fan duty (requires --nosafe)
 cctl fan cpu|gpu auto           # Restore individual fan to automatic EC control (independent)
 ```
+
+`silent`, manual fan duty, and per-fan `auto` require `cctl options experimental-fan on`; `cctl fan auto` and `cctl fan max` are always available.
 
 ### Fan Curves
 
@@ -106,22 +108,26 @@ While a curve is running, it keeps control of both fans. Other manual fan
 changes are unavailable until the curve stops. Applying a profile leaves fan
 control with the curve. Snapshot restore first sets both fans to automatic
 control, even when a curve is active, then applies the snapshot's curve state
-last. That final step can stop the current curve if the snapshot recorded no
-curve, or replace it with the saved curve configuration.
+and finally the saved TCC target (last, because an EC profile code resets the
+firmware TCC offset). That curve step can stop the current curve if the
+snapshot recorded no curve, or replace it with the saved curve configuration.
 `cctl fan auto` stops the curve and returns the fans to automatic control.
 
 You cannot edit or delete the curve that is currently running; stop it first.
 Deleting a saved curve asks for confirmation; add `--noconfirm` to skip the
 prompt. A snapshot copies the active curve settings and temperature/fan points,
-then restores that configuration after all other settings. It can restore the
+then restores that configuration after all other settings except the saved
+TCC target, which is applied last. It can restore the
 curve even if you later delete its saved profile. If no curve was active when
 the snapshot was saved, restore stops any currently running curve. Manual fan
 speeds are not included. Curves still run only for the current boot and do not
 start automatically at boot.
 When a login manager supports sleep notifications, cctl returns fans to
 automatic control before sleep and resumes the curve after wake. If the wake
-notification is missed, cctl keeps EC automatic control and resumes the curve
-if a monitored temperature rises above 85 °C.
+notification is missed, it detects the completed sleep through a suspend-aware
+clock and resumes the curve immediately, regardless of temperature. After a
+thermal safety handoff, the curve resumes once the temperature drops below
+90 °C.
 
 ### GPU MUX Switching
 Switches between **MSHybrid** (iGPU + dGPU) and **dGPU** (NVIDIA GPU only). A reboot is required to apply the change.
@@ -129,7 +135,10 @@ Switches between **MSHybrid** (iGPU + dGPU) and **dGPU** (NVIDIA GPU only). A re
 ```bash
 cctl mux                        # Show current MUX mode (MSHybrid / dGPU) & pending status
 cctl mux switch                 # Toggle MUX mode (stages in UEFI NVRAM, reboot to apply)
+cctl mux switch --noconfirm     # Toggle without the y/N confirmation prompt
 ```
+
+`--noconfirm` skips only the interactive prompt; the battery/AC preflight checks still apply.
 
 > **X11 hardware quirk:** In **dGPU** mode, the internal display starts at **40 Hz on every boot**, whether dGPU mode was selected in BIOS or with `cctl mux switch`. Run `cctl rr 165` to use the full 165 Hz refresh rate. To apply it automatically, add `cctl rr 165` to your desktop environment's autostart/startup applications. *(X11 sessions only; the autostart method depends on your desktop environment.)*
 
@@ -172,18 +181,23 @@ Use `--mask` to omit fields while saving or skip them while restoring. Separate
 field names with commas. For example: `cctl snap s mypcwork --mask epp,pl1,turbo`.
 Snapshot names can contain letters, numbers, hyphens, and underscores, but no
 spaces or other symbols. `snap` is a shorter alias for `snapshot`.
+Snapshots are stored as root-owned, world-readable files (`/var/lib/cctl/snapshots/<name>.conf`,
+mode `0644`), so you can inspect them directly with `cat`; only root can create,
+change, or delete them.
 `snap delete` asks for confirmation before removing a snapshot; add
 `--noconfirm` to skip the prompt (for example, `cctl snap del mypcwork --noconfirm`).
 Add `--dry-run` to `snap restore` to preview the settings and skipped
 fields without applying changes. Only `cctl set` and `cctl snap restore` accept
 `--dry-run`. Restore sets both fans to AUTO before applying the saved settings,
 even when a fan curve is active. The snapshot's curve
-setting is handled last and may stop or replace the active curve.
+setting is handled before the saved TCC target, which is applied last
+because an EC profile code resets the firmware TCC offset; the curve
+step may stop or replace the active curve.
 Use `--nosafe` to skip the initial AUTO step (for example,
 `cctl snap r mypcwork --mask kbe,kbc --nosafe`).
 `--mask nosafe` still works but is deprecated; use `--nosafe` instead.
 Available names are `nvidia_clock`, `nvidia_memclock`,
-`ec_code`, `turbo`, `gov`, `epp`, `pl1`, `pl2`, `kbe`, `kbc`, `kbb`,
+`ec_code`, `turbo`, `gov`, `epp`, `pl1`, `pl2`, `tcc`, `kbe`, `kbc`, `kbb`,
 `fn_lock`, `webcam`, `mic`, `bat`, `rr`, `scale`, and `fancurve`.
 `kbc` masks keyboard
 color, `kbb` brightness, `kbe` effect, and `bat` battery charge mode and thresholds.
@@ -232,9 +246,16 @@ cctl turbo on|off [--nosafe]    # Turbo ON sets fans to auto only in EC code 2/3
 cctl gov <governor>             # Available governors are read from the CPU driver
 cctl epp <preference>           # Available EPP choices are read from the CPU driver
 cctl rapl <pl1> <pl2>           # Set PL1/PL2 in watts (use 'skip' to omit one)
+cctl tcc [<target_c>]           # Show/set max CPU temp limit in °C (37-100, e.g. 85 — not the offset; cctl writes 100 - target)
 ```
 >
 > **RAPL limits:** PL2 ≤ 115 W always. PL1 ≤ 45 W normally, up to **90 W while EC profile code 2 is active**.
+>
+> **TCC target:** pass the desired max CPU temperature in °C (for example `cctl tcc 85` for 85 °C), **not** the TCC offset — `cctl` converts it to the hardware offset (`100 - target`) automatically. Targets below 55 °C or above 90 °C (`91–100 °C`) are allowed but print a warning —
+> they are outside the recommended range (**55–90 °C**): settings will still
+> be applied, but targets below 55 °C may make the system unstable and targets
+> above 90 °C may cause the CPU to overheat. The warning
+> also appears when such a target is applied via a profile or snapshot.
 
 ### Application Settings (Options)
 Application settings persist across reboots in `/var/lib/cctl/settings`:

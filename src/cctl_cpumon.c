@@ -115,6 +115,8 @@ typedef struct {
     double  grp_max_mhz[2];                /* current ceiling per group */
     double  util_total;                    /* 0..100 */
     bool    turbo_known, turbo_on;
+    int     freq_pinned;                   /* cores with scaling_max_freq < cpuinfo_max_freq */
+    double  pinned_mhz;                    /* lowest pinned scaling_max_freq, MHz */
     char    governor[24], epp[40];
     int     ec_code;
     double  prochot_c;
@@ -747,6 +749,8 @@ static const char *cpu_state_text(const CpuSnapshot *s, RGB *col)
             { st = "\xE2\x96\xB2 ABOVE PL1 (est.)"; sc = C_AMBER; }
         else if (pw && s->pkg_w >= s->pl1_w * 0.90 && s->util_total > 60)
             { st = "\xE2\x96\xA0 NEAR PL1 (est.)"; sc = C_AMBER; }
+        else if (s->turbo_known && s->turbo_on && s->freq_pinned > 0)
+            { static char cap[48]; snprintf(cap, sizeof cap, "\xE2\x96\xBE FREQ CAPPED %.0f MHz", s->pinned_mhz); st = cap; sc = C_AMBER; }
         else if (s->util_total < 10)
             { st = "\xE2\x97\x8F IDLE";             sc = C_CYAN; }
         else if (s->throttle_status_ok)
@@ -1418,6 +1422,7 @@ static void live_poll(CpuSnapshot *s)
 
     /* per-core frequency and current ceiling */
     double lim[2] = {0, 0}, peak[2] = {0, 0};
+    s->freq_pinned = 0; s->pinned_mhz = 0.0;
     for (int c = 0; c < s->ncore; c++) s->core_mhz[c] = 0;
     for (int cpu = 0; cpu < s->ncpu; cpu++) s->cpu_mhz[cpu] = 0;
     for (int cpu = 0; cpu < s->ncpu; cpu++) {
@@ -1429,6 +1434,10 @@ static void live_poll(CpuSnapshot *s)
             if (cur > s->core_mhz[core]) s->core_mhz[core] = cur;
         }
         double hw = cpufreq_khz(cpu, "cpuinfo_max_freq"), sw = cpufreq_khz(cpu, "scaling_max_freq");
+        if (sw > 0 && hw > 0 && sw < hw) {
+            s->freq_pinned++;
+            if (s->pinned_mhz <= 0.0 || sw / 1000.0 < s->pinned_mhz) s->pinned_mhz = sw / 1000.0;
+        }
         double c_lim = hw > 0 ? hw : sw;
         if (sw > 0 && c_lim > 0 && sw < c_lim) c_lim = sw;
         if (s->turbo_known && !s->turbo_on) {                 /* turbo off: cap at the base clock when the kernel exposes it */
@@ -1596,6 +1605,7 @@ static void print_json_snapshot(const CpuSnapshot *s)
     fputs(",\"cpu_fan_rpm\":", stdout); json_number(s->fan_rpm, s->fan_ok, 0);
     fputs(",\"turbo_enabled\":", stdout);
     if (s->turbo_known) fputs(s->turbo_on ? "true" : "false", stdout); else fputs("null", stdout);
+    fputs(",\"scaling_max_pinned_cores\":", stdout); printf("%d", s->freq_pinned);
     fputs(",\"governor\":", stdout); if (s->governor[0]) json_string(s->governor); else fputs("null", stdout);
     fputs(",\"epp\":", stdout); if (s->epp[0]) json_string(s->epp); else fputs("null", stdout);
     fputs(",\"cores\":[", stdout);

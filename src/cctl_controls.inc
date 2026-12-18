@@ -43,6 +43,51 @@ static int fnlock_toggle(void)
 
 #define TURBO_PATH "/sys/devices/system/cpu/intel_pstate/no_turbo"
 
+/* Scan every CPU for scaling_max_freq pinned below cpuinfo_max_freq.
+ * intel_pstate keeps whatever was last written to scaling_max_freq, so a
+ * pin left by an earlier session, an EC profile transition, or an external
+ * tool silently caps all cores at the base clock even while no_turbo=0.
+ * cctl's own `turbo off` only writes no_turbo=1 and never touches
+ * scaling_max_freq, so re-enabling turbo is where a foreign pin gets undone.
+ *
+ * With fix=1, raise pinned cores back to their hardware maximum. Outputs
+ * (any may be NULL) receive the number of affected cores plus, among them,
+ * the lowest pinned and highest hardware value in kHz. Returns the core
+ * count, or -1 when /sys/devices/system/cpu cannot be scanned. */
+static int cpufreq_scaling_max_gap(int fix, long *pinned_min_khz, long *hw_max_khz)
+{
+    DIR *d = opendir(CPU_SYSFS_DIR);
+    if (!d) return -1;
+
+    int gap = 0;
+    long pin_min = 0, hw_max = 0;
+    char path[512], hw_path[512], val[32];
+    struct dirent *ent;
+
+    while ((ent = readdir(d)) != NULL) {
+        int cpu_num;
+        if (cpu_index_from_name(ent->d_name, &cpu_num) < 0) continue;
+        if (cpu_sysfs_path(path, sizeof(path), cpu_num, "cpufreq/scaling_max_freq") < 0) continue;
+        long cur = read_sysfs_long(path, -1);
+        if (cur <= 0) continue;
+        if (cpu_sysfs_path(hw_path, sizeof(hw_path), cpu_num, "cpufreq/cpuinfo_max_freq") < 0) continue;
+        long hw = read_sysfs_long(hw_path, -1);
+        if (hw <= 0 || cur >= hw) continue;
+        if (fix) {
+            snprintf(val, sizeof(val), "%ld", hw);
+            if (write_sysfs(path, val) < 0) continue;
+        }
+        gap++;
+        if (gap == 1 || cur < pin_min) pin_min = cur;
+        if (hw > hw_max) hw_max = hw;
+    }
+    closedir(d);
+
+    if (pinned_min_khz) *pinned_min_khz = pin_min;
+    if (hw_max_khz) *hw_max_khz = hw_max;
+    return gap;
+}
+
 static int set_turbo(int enabled)
 {
     if (access(TURBO_PATH, F_OK) != 0) {
@@ -56,6 +101,15 @@ static int set_turbo(int enabled)
         return -1;
     }
     cctl_stream_printf("  Turbo boost: %s%s\n", enabled ? "ON" : "OFF", snapshot_applied_tag());
+    if (enabled) {
+        /* Undo any foreign scaling_max_freq pin while turbo is on
+         * (see cpufreq_scaling_max_gap). */
+        long pin_min = 0, hw_max = 0;
+        int raised = cpufreq_scaling_max_gap(1, &pin_min, &hw_max);
+        if (raised > 0)
+            cctl_stream_printf("  scaling_max_freq: raised %d core(s) %ld MHz -> %ld MHz (cpuinfo max)%s\n",
+                               raised, pin_min / 1000, hw_max / 1000, snapshot_applied_tag());
+    }
     return 0;
 }
 

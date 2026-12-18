@@ -1379,6 +1379,13 @@ static void status_system(void)
             cpu_profile.have_governor ? cpu_profile.governor : "N/A", C_RST,
             cpu_profile.have_epp ? C_CYN : C_DIM,
             cpu_profile.have_epp ? cpu_profile.epp : "N/A", C_RST);
+        if (turbo_val == 0) {
+            long pin_min = 0, hw_max = 0;
+            int pinned = cpufreq_scaling_max_gap(0, &pin_min, &hw_max);
+            if (pinned > 0)
+                row("Warning:", "Turbo is ON but scaling_max_freq is pinned at %s%ld MHz%s on %d core(s) (hardware max %ld MHz) -> run 'cctl turbo on' to restore",
+                    C_YLW, pin_min / 1000, C_RST, pinned, hw_max / 1000);
+        }
     }
 
     /* 3. RAPL PL1 and PL2 */

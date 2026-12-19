@@ -117,6 +117,8 @@ typedef struct {
     bool    turbo_known, turbo_on;
     int     freq_pinned;                   /* cores with scaling_max_freq < cpuinfo_max_freq */
     double  pinned_mhz;                    /* lowest pinned scaling_max_freq, MHz */
+    double  core_mhz_max;                  /* fastest current core frequency, MHz */
+    bool    freq_floor;                    /* loaded package clamped near its frequency floor */
     char    governor[24], epp[40];
     int     ec_code;
     double  prochot_c;
@@ -749,6 +751,8 @@ static const char *cpu_state_text(const CpuSnapshot *s, RGB *col)
             { st = "\xE2\x96\xB2 ABOVE PL1 (est.)"; sc = C_AMBER; }
         else if (pw && s->pkg_w >= s->pl1_w * 0.90 && s->util_total > 60)
             { st = "\xE2\x96\xA0 NEAR PL1 (est.)"; sc = C_AMBER; }
+        else if (s->freq_floor)
+            { static char fl[48]; snprintf(fl, sizeof fl, "\xE2\x96\xBE FREQ FLOOR %.0f MHz", s->core_mhz_max); st = fl; sc = C_AMBER; }
         else if (s->turbo_known && s->turbo_on && s->freq_pinned > 0)
             { static char cap[48]; snprintf(cap, sizeof cap, "\xE2\x96\xBE FREQ CAPPED %.0f MHz", s->pinned_mhz); st = cap; sc = C_AMBER; }
         else if (s->util_total < 10)
@@ -1422,7 +1426,7 @@ static void live_poll(CpuSnapshot *s)
 
     /* per-core frequency and current ceiling */
     double lim[2] = {0, 0}, peak[2] = {0, 0};
-    s->freq_pinned = 0; s->pinned_mhz = 0.0;
+    s->freq_pinned = 0; s->pinned_mhz = 0.0; s->core_mhz_max = 0;
     for (int c = 0; c < s->ncore; c++) s->core_mhz[c] = 0;
     for (int cpu = 0; cpu < s->ncpu; cpu++) s->cpu_mhz[cpu] = 0;
     for (int cpu = 0; cpu < s->ncpu; cpu++) {
@@ -1449,6 +1453,11 @@ static void live_poll(CpuSnapshot *s)
     }
     for (int c = 0; c < s->ncore; c++) { int g = s->core_group[c]; if (s->core_mhz[c] > peak[g]) peak[g] = s->core_mhz[c]; }
     for (int g = 0; g < 2; g++) s->grp_max_mhz[g] = lim[g] > peak[g] ? lim[g] : peak[g];   /* never let a bar overflow */
+    for (int c = 0; c < s->ncore; c++) if (s->core_mhz[c] > s->core_mhz_max) s->core_mhz_max = s->core_mhz[c];
+    /* A loaded package stuck near its hardware floor (below the 800 MHz
+     * minimum P-state) is clamped — e.g. the 0.4 GHz EC-conflict state —
+     * not scaling down normally. Gated on load so idle E-cores never trip it. */
+    s->freq_floor = s->util_total > 60 && s->core_mhz_max > 0 && s->core_mhz_max < 700;
 
     /* EC code comes strictly from the tuxedo_io cache; live PROCHOT reads
      * the current TCC target (sysfs or MSR 0x1A2) and falls back to the
@@ -1606,6 +1615,8 @@ static void print_json_snapshot(const CpuSnapshot *s)
     fputs(",\"turbo_enabled\":", stdout);
     if (s->turbo_known) fputs(s->turbo_on ? "true" : "false", stdout); else fputs("null", stdout);
     fputs(",\"scaling_max_pinned_cores\":", stdout); printf("%d", s->freq_pinned);
+    fputs(",\"freq_floor\":", stdout); fputs(s->freq_floor ? "true" : "false", stdout);
+    fputs(",\"max_core_mhz\":", stdout); json_number(s->core_mhz_max, s->core_mhz_max > 0, 0);
     fputs(",\"governor\":", stdout); if (s->governor[0]) json_string(s->governor); else fputs("null", stdout);
     fputs(",\"epp\":", stdout); if (s->epp[0]) json_string(s->epp); else fputs("null", stdout);
     fputs(",\"cores\":[", stdout);

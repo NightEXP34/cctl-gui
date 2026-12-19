@@ -100,7 +100,12 @@ power readings near RAPL limits as estimates. Current classification order in
 5. `ABOVE PL1 (est.)` above 102% of PL1.
 6. `NEAR PL1 (est.)` at 90% of PL1 or higher while total CPU utilization
    exceeds 60%.
-7. `IDLE` below 10% utilization. Otherwise, `NORMAL` appears only when the
+7. `FREQ FLOOR` when total utilization exceeds 60% while the fastest core
+   runs below 700 MHz — a loaded package stuck near its hardware floor (the
+   0.4 GHz EC-conflict state from the RAPL section) instead of scaling.
+8. `FREQ CAPPED` when Turbo is on but `scaling_max_freq` is pinned below
+   `cpuinfo_max_freq` on at least one core (reports the lowest pinned value).
+9. `IDLE` below 10% utilization. Otherwise, `NORMAL` appears only when the
    hardware status read succeeded; if it failed, the display says `STATUS N/A`.
 
 The monitor reads the RAPL TAU from
@@ -110,6 +115,28 @@ assume a fixed time window. Hardware throttle flags come from
 The package power-limit status is bit 10; the current thermal status is bit 0.
 Threshold estimates compare sampled package power with the configured RAPL
 limits and do not prove that a limit caused throttling.
+
+### `scaling_max_freq` pins and frequency-floor recovery
+
+`intel_pstate` keeps whatever was last written to `scaling_max_freq`. cctl
+never writes it downward, but a pin left by a firmware/EC transition or an
+external tool silently caps cores at the base clock while `no_turbo=0`, and
+an EC clamp can hold cores near the ~0.4 GHz floor after a load burst.
+
+`set_turbo(1)` — i.e. `cctl turbo on`, a `cctl set` profile with Turbo on,
+snapshot restore when the turbo state changes, and GUI startup replay —
+raises every core pinned below `cpuinfo_max_freq` back to the hardware
+maximum (`cpufreq_scaling_max_gap()` in `src/cctl_controls.inc`) and prints
+the restore. It is a no-op when nothing is pinned, so re-running it after
+any frequency drop or binary upgrade is safe.
+
+Visibility: `cctl status` warns when Turbo is on and cores are pinned, and
+prints the kernel `package_throttle_count` counter (`Throttle:` line;
+`package_throttle_count` in `--json`). `cctl cpumon` shows `FREQ CAPPED` /
+`FREQ FLOOR` states and exposes `scaling_max_pinned_cores`, `freq_floor`,
+and `max_core_mhz` in `--json`. The 0.4 GHz throttle observed on the tested
+laptop came from EC conflicts with RAPL sub-zone/`psys` writes (see below);
+cctl writes only `intel-rapl:0` constraint 0/1.
 
 ### Governor, EPP, and snapshots
 

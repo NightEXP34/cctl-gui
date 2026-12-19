@@ -1364,6 +1364,13 @@ static void status_system(void)
     if (read_sysfs_str(TURBO_PATH, buf, sizeof(buf)) >= 0)
         turbo_val = atoi(buf);
 
+    /* Pin scan is shared by both output modes: text prints the warning line,
+     * JSON exposes the count so scripts can distinguish a pin from throttling. */
+    long pin_min = 0, hw_max = 0;
+    int pinned_cores = 0;
+    if (turbo_val == 0)
+        pinned_cores = cpufreq_scaling_max_gap(0, &pin_min, &hw_max);
+
     if (json_output) {
         if (turbo_val == 0 || turbo_val == 1)
             json_field_bool("turbo_enabled", turbo_val == 0);
@@ -1371,6 +1378,7 @@ static void status_system(void)
             json_field_null("turbo_enabled");
         json_field_str_or_null("governor", cpu_profile.have_governor ? cpu_profile.governor : NULL);
         json_field_str_or_null("epp", cpu_profile.have_epp ? cpu_profile.epp : NULL);
+        json_field_int("scaling_max_pinned_cores", pinned_cores);
     } else {
         row("CPU Profile:", "Turbo %s%s%s, gov: %s%s%s, epp: %s%s%s",
             turbo_val == 0 ? C_GRN : (turbo_val == 1 ? C_RED : C_DIM),
@@ -1379,13 +1387,9 @@ static void status_system(void)
             cpu_profile.have_governor ? cpu_profile.governor : "N/A", C_RST,
             cpu_profile.have_epp ? C_CYN : C_DIM,
             cpu_profile.have_epp ? cpu_profile.epp : "N/A", C_RST);
-        if (turbo_val == 0) {
-            long pin_min = 0, hw_max = 0;
-            int pinned = cpufreq_scaling_max_gap(0, &pin_min, &hw_max);
-            if (pinned > 0)
-                row("Warning:", "Turbo is ON but scaling_max_freq is pinned at %s%ld MHz%s on %d core(s) (hardware max %ld MHz) -> run 'cctl turbo on' to restore",
-                    C_YLW, pin_min / 1000, C_RST, pinned, hw_max / 1000);
-        }
+        if (pinned_cores > 0)
+            row("Warning:", "Turbo is ON but scaling_max_freq is pinned at %s%ld MHz%s on %d core(s) (hardware max %ld MHz) -> run 'cctl turbo on' to restore",
+                C_YLW, pin_min / 1000, C_RST, pinned_cores, hw_max / 1000);
     }
 
     /* 3. RAPL PL1 and PL2 */
@@ -1430,6 +1434,16 @@ static void status_system(void)
         row("CPU Max Freq:", "E-Core %s%d MHz%s", C_CYN, e_max, C_RST);
     else
         row("CPU Max Freq:", "%sN/A%s", C_DIM, C_RST);
+
+    /* 4b. Kernel package throttle counter: thermal/PROCHOT events since boot */
+    long throttle_events = read_sysfs_long("/sys/devices/system/cpu/cpu0/thermal_throttle/package_throttle_count", -1);
+    if (json_output) {
+        if (throttle_events >= 0) json_field_int("package_throttle_count", throttle_events);
+        else json_field_null("package_throttle_count");
+    } else if (throttle_events > 0)
+        row("Throttle:", "%s%ld package throttle event(s) since boot%s", C_YLW, throttle_events, C_RST);
+    else if (throttle_events >= 0)
+        row("Throttle:", "%snone since boot%s", C_DIM, C_RST);
 
     if (json_output) {
         if (have_mode_state && mode_state.core_clock_known && mode_state.core_clock_set) {
